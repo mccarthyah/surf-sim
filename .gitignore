@@ -1,0 +1,21 @@
+# Godot generated
+.godot/
+*.import
+
+# Local engine pulls from Google Drive (Godot binary + web templates, ~170 MB)
+tools/
+google_drive/
+
+# Exported builds
+build/
+export/
+
+# Local downloads / archives
+*.zip
+*.tpz
+*.001
+*.002
+
+# OS / editor noise
+.DS_Store
+*.swp
