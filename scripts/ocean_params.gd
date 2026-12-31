@@ -17,12 +17,12 @@ var wave_height_m: float = 1.9 ## significant wave height Hs
 var swell_period_s: float = 8.5 ## peak period Tp (wavelength via dispersion)
 var wave_direction_deg: float = 0.0 ## 0 = straight toward shore, +/- toward sides
 var steepness: float = 1.0 ## spectrum steepness + Gerstner crest sharpness
-var set_punch: float = 1.35 ## wave-group envelope makes some waves bigger
+var set_punch: float = 1.5 ## wave-group envelope makes some waves bigger
 
 # -- breaking & bathymetry ------------------------------------------------------
 var break_intensity: float = 0.65 ## foam amount + rip-channel strength
 var break_shape: int = BREAK_PLUNGING ## sets breaker index gamma
-var curl_pitch: float = 1.0 ## lip-pitch multiplier (0 = no curl, 1.6 = very hollow)
+var curl_pitch: float = 1.15 ## lip-pitch multiplier (0 = no curl, 1.6 = very hollow)
 var bar_position_m: float = 78.0 ## how far offshore the sandbar sits
 var sandbar_height: float = 1.3 ## how much the bar shallows the bottom
 var deep_depth_m: float = 18.0 ## effective offshore depth cap (physics)
@@ -67,12 +67,12 @@ func gamma() -> float:
 ## heavy waves pitch harder and throw further. Scaled by the curl knob,
 ## break intensity and steepness.
 func pitch_gain() -> float:
-	var base := 2.2
+	var base := 1.2
 	match break_shape:
 		BREAK_PLUNGING:
-			base = 11.0
+			base = 6.0
 		BREAK_HEAVY:
-			base = 13.0
+			base = 7.5
 	return base * curl_pitch * (0.55 + 0.45 * break_intensity)
 
 
@@ -80,7 +80,7 @@ func throw_gain() -> float:
 	var base := 1.1
 	match break_shape:
 		BREAK_PLUNGING:
-			base = 6.4
+			base = 11.5
 		BREAK_HEAVY:
 			base = 7.5
 	return base * curl_pitch * (0.7 + 0.3 * steepness_t())
@@ -144,7 +144,7 @@ static func presets() -> Dictionary:
 		},
 		"Fun Beach Break": {
 			"wave_height_m": 1.9, "swell_period_s": 8.5, "wave_direction_deg": 0.0,
-			"steepness": 1.0, "set_punch": 1.35, "wind": -0.25, "break_intensity": 0.65,
+			"steepness": 1.0, "set_punch": 1.5, "wind": -0.25, "break_intensity": 0.65,
 			"break_shape": BREAK_PLUNGING, "curl_pitch": 1.25, "bar_position_m": 78.0, "sandbar_height": 1.3,
 			"deep_depth_m": 18.0, "tide": 0.1, "beach_slope": 0.5, "sun_time": 0.35,
 		},

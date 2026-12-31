@@ -61,8 +61,9 @@ you see can never disagree:
   on — Gerstner Q is amplified and crest particles are *thrown* forward
   (with a slight drop) in proportion to break index, break shape and the
   Curl slider. The surface genuinely folds: the lip pitches over the face
-  and a tube opens (verified in the self-test: Heavy Barrel produces
-  ~2 m of overhead clearance). Spilling waves barely pitch; Heavy waves
+  and a tube opens (measured at the surfer's branch: ~1.2 m of overhead on
+  the default and Fun presets, ~3.6 m with full cover on Heavy Barrel — a
+  hollow the surfer can ride inside). Spilling waves barely pitch; Heavy waves
   pitch hardest. Past the limit the lip collapses into the impact foam.
 - **Breaking & foam**: where shoaled height reaches γ·depth the wave is
   flagged breaking; the shader paints crest streaks, lip-impact foam

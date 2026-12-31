@@ -24,11 +24,24 @@ var clamp_timer: float = 0.0 ## stall-in-barrel timer before the lip clamps down
 var covered_now: bool = false
 
 var _person: Node3D
-var _arm_l: Node3D
-var _arm_r: Node3D
-var _leg_l: Node3D
-var _leg_r: Node3D
-var _torso: Node3D
+var _thigh_f: MeshInstance3D
+var _shin_f: MeshInstance3D
+var _thigh_b: MeshInstance3D
+var _shin_b: MeshInstance3D
+var _torso: MeshInstance3D
+var _neck: MeshInstance3D
+var _uarm_f: MeshInstance3D
+var _forearm_f: MeshInstance3D
+var _uarm_b: MeshInstance3D
+var _forearm_b: MeshInstance3D
+var _pelvis_mesh: MeshInstance3D
+var _head_mesh: MeshInstance3D
+var _hair_mesh: MeshInstance3D
+var _hand_f: MeshInstance3D
+var _hand_b: MeshInstance3D
+var _foot_f: MeshInstance3D
+var _foot_b: MeshInstance3D
+var _face_sign := 1.0 ## +1 rider faces local +X, -1 mirrored (wave-face side)
 var _wake: CPUParticles3D
 
 
@@ -48,7 +61,8 @@ func setup(p: OceanParams, spec: WaveSpectrum3D, start_pos: Vector3) -> void:
 
 
 func _build_visuals() -> void:
-	# Board: flattened, elongated sphere + deck stripe.
+	# Board: flattened, elongated sphere + deck stripe. Node origin is
+	# the waterline; the deck top sits at ~y=0.09-0.10 where feet plant.
 	var board := MeshInstance3D.new()
 	var sm := SphereMesh.new()
 	sm.radius = 0.5
@@ -57,14 +71,14 @@ func _build_visuals() -> void:
 	sm.rings = 10
 	board.mesh = sm
 	board.scale = Vector3(0.62, 0.14, 2.9)
-	board.position = Vector3(0, 0.08, 0)
+	board.position = Vector3(0, 0.02, 0)
 	board.material_override = _mat(Color(0.97, 0.42, 0.3), 0.5)
 	add_child(board)
 	var stripe := MeshInstance3D.new()
 	var sb := BoxMesh.new()
-	sb.size = Vector3(0.14, 0.03, 2.3)
+	sb.size = Vector3(0.14, 0.02, 2.3)
 	stripe.mesh = sb
-	stripe.position = Vector3(0, 0.16, 0)
+	stripe.position = Vector3(0, 0.085, 0)
 	stripe.material_override = _mat(Color(1.0, 0.95, 0.8), 0.5)
 	add_child(stripe)
 
@@ -74,68 +88,45 @@ func _build_visuals() -> void:
 	var shirt := _mat(Color(0.1, 0.55, 0.62), 0.8)
 	var shorts := _mat(Color(0.16, 0.24, 0.32), 0.85)
 
-	# Legs on hip pivots (sit pose rotates them forward onto the board).
-	_leg_l = Node3D.new()
-	_leg_l.position = Vector3(-0.16, 0.95, 0.1)
-	_person.add_child(_leg_l)
-	_leg_r = Node3D.new()
-	_leg_r.position = Vector3(0.16, 0.95, 0.1)
-	_person.add_child(_leg_r)
-	for leg in [_leg_l, _leg_r]:
-		var thigh := MeshInstance3D.new()
-		var cap := CapsuleMesh.new()
-		cap.radius = 0.09
-		cap.height = 0.8
-		thigh.mesh = cap
-		thigh.position = Vector3(0, -0.38, 0)
-		thigh.material_override = shorts
-		leg.add_child(thigh)
-
-	# Torso on a hip pivot.
-	_torso = Node3D.new()
-	_torso.position = Vector3(0, 0.98, 0.08)
-	_person.add_child(_torso)
-	var chest := MeshInstance3D.new()
-	var ccap := CapsuleMesh.new()
-	ccap.radius = 0.17
-	ccap.height = 0.72
-	chest.mesh = ccap
-	chest.position = Vector3(0, 0.34, 0)
-	chest.material_override = shirt
-	_torso.add_child(chest)
-	var head := MeshInstance3D.new()
-	var hsphere := SphereMesh.new()
-	hsphere.radius = 0.16
-	hsphere.height = 0.32
-	hsphere.radial_segments = 14
-	hsphere.rings = 8
-	head.mesh = hsphere
-	head.position = Vector3(0, 0.82, 0)
-	head.material_override = skin
-	_torso.add_child(head)
-	var hair := MeshInstance3D.new()
-	hair.mesh = hsphere
-	hair.scale = Vector3(1.05, 0.72, 1.05)
-	hair.position = Vector3(0, 0.9, 0.03)
-	hair.material_override = _mat(Color(0.25, 0.16, 0.1), 0.9)
-	_torso.add_child(hair)
-
-	# Arms on shoulder pivots.
-	_arm_l = Node3D.new()
-	_arm_l.position = Vector3(-0.27, 0.58, 0)
-	_torso.add_child(_arm_l)
-	_arm_r = Node3D.new()
-	_arm_r.position = Vector3(0.27, 0.58, 0)
-	_torso.add_child(_arm_r)
-	for arm in [_arm_l, _arm_r]:
-		var limb := MeshInstance3D.new()
-		var acap := CapsuleMesh.new()
-		acap.radius = 0.06
-		acap.height = 0.66
-		limb.mesh = acap
-		limb.position = Vector3(0, -0.3, 0)
-		limb.material_override = skin
-		arm.add_child(limb)
+	# Limbs are capsule meshes stretched joint-to-joint every frame
+	# (see _refresh_visual), so the feet stay planted on the deck in
+	# every pose: prone paddling, pop-up, crouched stance.
+	_thigh_f = _limb(0.09, shorts)
+	_shin_f = _limb(0.062, skin)
+	_thigh_b = _limb(0.09, shorts)
+	_shin_b = _limb(0.062, skin)
+	_torso = _limb(0.165, shirt)
+	_neck = _limb(0.055, skin)
+	_uarm_f = _limb(0.055, skin)
+	_forearm_f = _limb(0.047, skin)
+	_uarm_b = _limb(0.055, skin)
+	_forearm_b = _limb(0.047, skin)
+	_pelvis_mesh = MeshInstance3D.new()
+	var psm := SphereMesh.new()
+	psm.radius = 0.5
+	psm.height = 1.0
+	psm.radial_segments = 14
+	psm.rings = 8
+	_pelvis_mesh.mesh = psm
+	_pelvis_mesh.material_override = shorts
+	_person.add_child(_pelvis_mesh)
+	_head_mesh = MeshInstance3D.new()
+	var hsm := SphereMesh.new()
+	hsm.radius = 0.16
+	hsm.height = 0.32
+	hsm.radial_segments = 14
+	hsm.rings = 8
+	_head_mesh.mesh = hsm
+	_head_mesh.material_override = skin
+	_person.add_child(_head_mesh)
+	_hair_mesh = MeshInstance3D.new()
+	_hair_mesh.mesh = hsm
+	_hair_mesh.material_override = _mat(Color(0.25, 0.16, 0.1), 0.9)
+	_person.add_child(_hair_mesh)
+	_hand_f = _ball(0.11, skin)
+	_hand_b = _ball(0.11, skin)
+	_foot_f = _foot_mesh(skin)
+	_foot_b = _foot_mesh(skin)
 
 	# Wake spray while riding.
 	_wake = CPUParticles3D.new()
@@ -160,6 +151,114 @@ func _build_visuals() -> void:
 	_wake.mesh = dm
 	_wake.position = Vector3(0, 0.1, 1.1)
 	add_child(_wake)
+
+
+func _limb(r: float, mat: Material) -> MeshInstance3D:
+	var m := MeshInstance3D.new()
+	var cap := CapsuleMesh.new()
+	cap.radius = r
+	cap.height = 1.0
+	cap.radial_segments = 10
+	cap.rings = 4
+	m.mesh = cap
+	m.material_override = mat
+	_person.add_child(m)
+	return m
+
+
+func _ball(diam: float, mat: Material) -> MeshInstance3D:
+	var m := MeshInstance3D.new()
+	var s := SphereMesh.new()
+	s.radius = diam * 0.5
+	s.height = diam
+	s.radial_segments = 10
+	s.rings = 6
+	m.mesh = s
+	m.material_override = mat
+	_person.add_child(m)
+	return m
+
+
+func _foot_mesh(mat: Material) -> MeshInstance3D:
+	var m := MeshInstance3D.new()
+	var b := BoxMesh.new()
+	b.size = Vector3(0.27, 0.06, 0.11)
+	m.mesh = b
+	m.material_override = mat
+	_person.add_child(m)
+	return m
+
+
+func _place_limb(mesh: MeshInstance3D, a: Vector3, b: Vector3) -> void:
+	## Stretch the unit capsule between joints a and b (board space).
+	var d := b - a
+	var len := d.length()
+	if len < 0.001:
+		mesh.visible = false
+		return
+	mesh.visible = true
+	var y := d / len
+	var helper := Vector3.RIGHT if absf(y.x) < 0.9 else Vector3.BACK
+	var x := (helper - y * helper.dot(y)).normalized()
+	var z := x.cross(y)
+	mesh.transform = Transform3D(Basis(x, y * len, z), (a + b) * 0.5)
+
+
+func _place_foot(mesh: MeshInstance3D, p: Vector3, fwd: Vector3) -> void:
+	var x := fwd.normalized()
+	var y := Vector3.UP
+	var z := x.cross(y).normalized()
+	x = y.cross(z).normalized()
+	mesh.transform = Transform3D(Basis(x, y, z), p)
+
+
+func _prone_joints() -> Dictionary:
+	## Paddling pose: body stretched along the board, head to the nose.
+	var j := {}
+	j["foot_f"] = Vector3(-0.10, 0.17, 1.02)
+	j["foot_b"] = Vector3(0.10, 0.17, 1.05)
+	j["knee_f"] = Vector3(-0.11, 0.21, 0.62)
+	j["knee_b"] = Vector3(0.11, 0.21, 0.65)
+	j["hip_f"] = Vector3(-0.10, 0.29, 0.24)
+	j["hip_b"] = Vector3(0.10, 0.29, 0.27)
+	j["pelvis"] = Vector3(0.0, 0.31, 0.25)
+	j["chest"] = Vector3(0.0, 0.39, -0.30)
+	j["neck"] = Vector3(0.0, 0.47, -0.52)
+	j["head"] = Vector3(0.0, 0.54, -0.69)
+	j["sh_f"] = Vector3(-0.21, 0.41, -0.36)
+	j["sh_b"] = Vector3(0.21, 0.41, -0.36)
+	var ph_l := stroke_phase
+	var ph_r := stroke_phase + PI
+	j["hand_f"] = Vector3(-0.40, 0.12 + 0.13 * cos(ph_l), -0.08 - 0.50 * sin(ph_l))
+	j["hand_b"] = Vector3(0.40, 0.12 + 0.13 * cos(ph_r), -0.08 - 0.50 * sin(ph_r))
+	j["elb_f"] = (j["sh_f"] as Vector3).lerp(j["hand_f"] as Vector3, 0.5) + Vector3(-0.09, -0.03, 0.05)
+	j["elb_b"] = (j["sh_b"] as Vector3).lerp(j["hand_b"] as Vector3, 0.5) + Vector3(0.09, -0.03, 0.05)
+	return j
+
+
+func _stand_joints() -> Dictionary:
+	## Riding stance: sideways, feet along the board, knees bent
+	# toward +X (the wave face), hips low, arms spread along the wave.
+	var j := {}
+	j["foot_f"] = Vector3(0.03, 0.10, -0.45)
+	j["foot_b"] = Vector3(0.01, 0.10, 0.50)
+	j["knee_f"] = Vector3(0.30, 0.40, -0.32)
+	j["knee_b"] = Vector3(0.28, 0.42, 0.36)
+	j["hip_f"] = Vector3(-0.05, 0.70, -0.16)
+	j["hip_b"] = Vector3(-0.05, 0.70, 0.20)
+	j["pelvis"] = Vector3(-0.05, 0.72, 0.02)
+	j["chest"] = Vector3(0.05, 1.16, 0.02)
+	j["neck"] = Vector3(0.08, 1.32, 0.0)
+	j["head"] = Vector3(0.09, 1.50, -0.01)
+	j["sh_f"] = Vector3(0.06, 1.28, -0.26)
+	j["sh_b"] = Vector3(0.06, 1.28, 0.30)
+	j["elb_f"] = Vector3(0.17, 1.00, -0.58)
+	j["hand_f"] = Vector3(0.25, 0.80, -0.84)
+	j["elb_b"] = Vector3(0.03, 1.02, 0.60)
+	j["hand_b"] = Vector3(-0.05, 0.84, 0.80)
+	return j
+
+
 
 
 func request_hop() -> void:
@@ -188,7 +287,7 @@ func _step(dt: float, input_world: Vector2, t: float) -> void:
 	var h: float = smp["height"]
 	var nrm: Vector3 = smp["normal"]
 	last_h = h
-	covered_now = float(smp["covered"]) > 0.25 and float(smp["pitch_on"]) > 0.3
+	covered_now = float(smp["covered"]) > 0.25
 	# Beached on the swash tongue: sheet thinner than the board's draft.
 	var thick := h - TerrainProfile.seabed_elevation_at(pos.x, pos.z, params)
 	var grounded := thick < 0.2 and depth < 0.05 ## 0.15 = clamp floor (dry sheet)
@@ -342,28 +441,54 @@ func _refresh_visual(t: float, dt: float) -> void:
 	var w := clampf(dt * (6.0 if speed > 0.6 else 2.5), 0.0, 1.0)
 	global_transform.basis = Basis(cur_q.slerp(target_q, w))
 
-	# Pose: sitting/paddling <-> standing carve.
+	# Pose: blend prone paddling <-> sideways standing stance by
+	# ride_factor (joints in board space, feet planted on the deck).
+	# Facing mirrors toward the wave face (uphill of the surface).
 	var ride := ride_factor
-	_leg_l.rotation.x = lerpf(1.25, 0.18, ride)
-	_leg_r.rotation.x = lerpf(1.15, -0.12, ride)
-	_torso.rotation.x = lerpf(0.12, 0.38, ride)
-	_torso.rotation.y = lerpf(0.0, -0.5, ride) * clampf(vel.x * 0.06, -1.0, 1.0)
+	if airborne:
+		ride = 1.0
+	if wiped_out:
+		ride = 0.0
+	var up_face := Vector3(-nrm.x, 0.0, -nrm.z)
+	if up_face.length() > 0.12:
+		var fl: Vector3 = global_transform.basis.inverse() * up_face.normalized()
+		if absf(fl.x) > 0.25:
+			var tgt := 1.0 if fl.x >= 0.0 else -1.0
+			_face_sign = lerpf(_face_sign, tgt, clampf(dt * 3.0, 0.0, 1.0))
+	var prone := _prone_joints()
+	var stand := _stand_joints()
+	var j := {}
+	for k in stand.keys():
+		var v: Vector3 = (prone[k] as Vector3).lerp(stand[k] as Vector3, ride)
+		v.x *= _face_sign
+		j[k] = v
+	_place_limb(_thigh_f, j["hip_f"], j["knee_f"])
+	_place_limb(_shin_f, j["knee_f"], j["foot_f"])
+	_place_limb(_thigh_b, j["hip_b"], j["knee_b"])
+	_place_limb(_shin_b, j["knee_b"], j["foot_b"])
+	_place_limb(_torso, j["pelvis"], j["chest"])
+	_place_limb(_neck, j["chest"], j["head"])
+	_place_limb(_uarm_f, j["sh_f"], j["elb_f"])
+	_place_limb(_forearm_f, j["elb_f"], j["hand_f"])
+	_place_limb(_uarm_b, j["sh_b"], j["elb_b"])
+	_place_limb(_forearm_b, j["elb_b"], j["hand_b"])
+	_pelvis_mesh.position = j["pelvis"]
+	_pelvis_mesh.scale = Vector3(0.36, 0.24, 0.32)
+	_head_mesh.position = j["head"]
+	_hair_mesh.position = (j["head"] as Vector3) + Vector3(-0.045 * _face_sign * ride, 0.055, 0.05 * (1.0 - ride))
+	_hair_mesh.scale = Vector3(1.06, 0.75, 1.06)
+	_hand_f.position = j["hand_f"]
+	_hand_b.position = j["hand_b"]
+	var foot_fwd := (Vector3(_face_sign, 0.0, 0.0) * ride + Vector3(0.0, 0.0, 1.0) * (1.0 - ride)).normalized()
+	_place_foot(_foot_f, j["foot_f"], foot_fwd)
+	_place_foot(_foot_b, j["foot_b"], foot_fwd)
 	if wiped_out:
 		_person.rotation.x = sin(t * 6.0) * 0.7
 		_person.position.y = -0.25
-	elif airborne:
-		_person.rotation.x = 0.0
-		_person.position.y = 0.05
 	else:
 		_person.rotation.x = 0.0
-		_person.position.y = lerpf(0.05, 0.16, ride)
-	var paddle := 1.0 - ride
-	_arm_l.rotation.x = sin(stroke_phase) * 0.95 * paddle + lerpf(0.0, -0.25, ride)
-	_arm_r.rotation.x = sin(stroke_phase + PI) * 0.95 * paddle + lerpf(0.0, -0.25, ride)
-	_arm_l.rotation.z = lerpf(0.15, 1.15, ride)
-	_arm_r.rotation.z = lerpf(-0.15, -1.15, ride)
+		_person.position.y = 0.0
 	_wake.emitting = ride_factor > 0.4 and speed > 6.0 and not airborne
-
 
 func speed_kmh() -> float:
 	return vel.length() * 3.6

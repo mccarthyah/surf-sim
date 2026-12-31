@@ -287,16 +287,16 @@ func _grid_indices(nx: int, nz: int) -> PackedInt32Array:
 
 
 func _build_ocean() -> void:
-	var nx := 190
+	var nx := 260
 	var x0 := -420.0
 	var x1 := 420.0
-	# Non-uniform rows: fine (1.25 m) through the break zone so a pitching
+	# Non-uniform rows: fine (0.9 m) through the break zone so a pitching
 	# lip/fold actually resolves, coarse offshore and up the beach.
 	var row_z := PackedFloat32Array()
 	for i in 50:
 		row_z.append(lerpf(-420.0, -160.0, float(i) / 50.0))
-	for i in 140:
-		row_z.append(lerpf(-160.0, 35.0, float(i) / 140.0))
+	for i in 215:
+		row_z.append(lerpf(-160.0, 35.0, float(i) / 215.0))
 	for i in 21:
 		row_z.append(lerpf(35.0, 70.0, float(i) / 20.0))
 	var nz := row_z.size() - 1

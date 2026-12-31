@@ -33,7 +33,8 @@ uniform float u_break_intensity = 0.65;
 uniform vec3 u_seed_phases = vec3(0.0, 1.7, 0.4);
 uniform float u_break_depth = 3.0;
 uniform float u_wind_chop = 0.3;
-uniform vec3 u_pitch = vec3(1.6, 0.29, 0.9); // x=Q gain, y=lip drop, z=crest throw
+uniform vec3 u_pitch = vec3(1.6, 0.011, 0.9); // x=Q gain, y=lip drop, z=crest throw
+uniform vec2 u_main_dir = vec2(0.0, 1.0);
 
 // Appearance
 uniform vec3 u_sun_dir = vec3(0.0, 0.8, -0.4);
@@ -118,7 +119,7 @@ float shoal_factor(float depth) {
 float warp_integrand(float u, float x) {
 	float shore = shore_z_at(x);
 	float depth = physics_depth_at(vec2(x, shore - u));
-	return sqrt(tanh(u_peak_k * max(depth, 0.02)));
+	return 1.0 / max(sqrt(tanh(u_peak_k * max(depth, 0.02))), 0.33);
 }
 
 
@@ -129,8 +130,8 @@ float warp_offshore(float u, float x) {
 	float sum = 0.0;
 	float prev_u = 0.0;
 	float prev_f = warp_integrand(0.0, x);
-	for (int i = 1; i <= 10; i++) {
-		float uu = u * float(i) / 10.0;
+	for (int i = 1; i <= 6; i++) {
+		float uu = u * float(i) / 6.0;
 		float f = warp_integrand(uu, x);
 		sum += (prev_f + f) * 0.5 * (uu - prev_u);
 		prev_u = uu;
@@ -176,8 +177,8 @@ float fbm(vec2 p) {
 // mirrors WaveSpectrum3D._surface_point exactly.
 vec3 surf_point(vec2 p, vec2 wpos, float total, float hs_loc, float depth, float pitch_on, float sat) {
 	float h_sum = 0.0;
-	float drop_sum = 0.0;
-	vec2 horiz = vec2(0.0);
+	vec2 horiz_base = vec2(0.0);
+	vec2 horiz_pitch = vec2(0.0);
 	for (int i = 0; i < 24; i++) {
 		if (i >= u_wave_count) {
 			break;
@@ -190,19 +191,19 @@ vec3 surf_point(vec2 p, vec2 wpos, float total, float hs_loc, float depth, float
 		float cs = cos(phase);
 		h_sum += amp * sn;
 		float pw = u_wave_misc[i].w;
-		float q_eff = u_wave_misc[i].z * (1.0 + u_pitch.x * pitch_on * pw);
-		horiz += q_eff * amp * cs * dir;
-		float crest = max(sn, 0.0);
-		crest = crest * crest * crest;
-		horiz += amp * u_pitch.z * pitch_on * pw * crest * dir;
-		drop_sum += amp * pw * crest * max(sn, 0.0);
+		horiz_base += u_wave_misc[i].z * amp * cs * dir;
+		float pitch_disp = u_wave_misc[i].z * amp * cs * u_pitch.x * pitch_on * pw;
+		horiz_pitch += pitch_disp * dir;
 	}
 	float hgt = h_sum * total;
+	float cf = clamp((hgt / max(hs_loc, 0.05) + 0.10) / 0.60, 0.0, 1.0);
+	float cf3 = cf * cf * cf;
 	float shallow_t = 1.0 - smoothstep(2.0, 14.0, depth);
 	float stokes = u_stokes_base * (0.35 + 0.65 * shallow_t);
 	hgt += stokes * hgt * abs(hgt) / max(hs_loc, 0.05);
-	hgt -= drop_sum * pitch_on * u_pitch.y * total;
-	horiz *= total * (1.0 - 0.65 * sat);
+	hgt -= pitch_on * cf3 * cf3 * cf * cf * u_pitch.y * hs_loc * total;
+	vec2 horiz = horiz_base * total * (1.0 - 0.65 * sat) + horiz_pitch * total * (1.0 - 0.25 * sat);
+	horiz += u_main_dir * (u_pitch.z * pitch_on * 0.28 * hs_loc * cf3) * total * (1.0 - 0.25 * sat);
 	horiz *= 0.15 + 0.85 * smoothstep(0.0, 3.0, depth);
 	vec2 wxz = p + horiz;
 	float bed = seabed_elev_at(wxz);
@@ -232,7 +233,7 @@ void vertex() {
 	float total = shoal * limit_scale * genv;
 
 	float bidx = depth > 0.05 ? hs_loc / (u_gamma * max(depth, 0.35)) : 0.0;
-	float pitch_on = smoothstep(0.55, 0.95, bidx) * (1.0 - 0.75 * smoothstep(1.3, 1.9, bidx)) * smoothstep(1.2, 2.6, depth);
+	float pitch_on = smoothstep(0.5, 0.88, bidx) * (1.0 - 0.85 * smoothstep(1.15, 1.6, bidx)) * smoothstep(1.2, 2.6, depth);
 
 	vec3 P = surf_point(xz, wpos, total, hs_loc, depth, pitch_on, sat);
 	float e = 0.5;

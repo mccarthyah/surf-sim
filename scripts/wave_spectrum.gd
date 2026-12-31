@@ -88,7 +88,7 @@ func build(p: OceanParams) -> void:
 		var om := TAU * f
 		var shape := pow(fp / f, 5.0) * exp(-1.25 * pow(fp / f, 4.0))
 		shape *= 1.0 + 2.3 * exp(-pow(f - fp, 2.0) / (2.0 * pow(0.08 * fp, 2.0)))
-		var spread_deg := rng.randf_range(-1.0, 1.0) * 30.0 * (1.15 - 0.35 * t)
+		var spread_deg := rng.randf_range(-1.0, 1.0) * 17.0 * (1.15 - 0.35 * t)
 		dirs.append(main_dir.rotated(deg_to_rad(spread_deg)))
 		c_ks.append(om * om / G)
 		c_oms.append(om)
@@ -206,16 +206,17 @@ func _limit_scale(depth: float, hs_loc: float) -> float:
 func _warp_integrand(u: float, x: float) -> float:
 	var shore := TerrainProfile.shore_z_at(x, params)
 	var depth := TerrainProfile.physics_depth_at(x, shore - u, params)
-	return sqrt(tanh(peak_k * maxf(depth, 0.02)))
+	return 1.0 / maxf(sqrt(tanh(peak_k * maxf(depth, 0.02))), 0.33)
 
 
-## Phase-warped offshore distance: integral of c_local/c_deep from the
+## Phase-warped offshore distance: integral of c_deep/c_local from the
 ## shoreline out to u. Wavelengths compress shoreward because the
-## integrand drops below 1 in shallow water. (Mirrored in the shader.)
+## integrand rises above 1 in shallow water (waves slow down, crests
+## bunch). Clamped to 3x compression at the waterline. (Mirrored in shader.)
 func warp_offshore(u: float, x: float) -> float:
 	if u <= 0.0:
 		return 0.0
-	var steps := 10
+	var steps := 6
 	var sum := 0.0
 	var prev_u := 0.0
 	var prev_f := _warp_integrand(0.0, x)
@@ -259,7 +260,7 @@ func _scalars_at(x: float, z: float, t: float) -> Dictionary:
 		b = hs_loc / (params.gamma() * maxf(depth, 0.35))
 	# Lip pitch lives in a band around the breaking limit: it winds up as
 	# the wave approaches gamma*h, then collapses into foam past ~1.4.
-	var pitch_on := TerrainProfile.ss(0.55, 0.95, b) * (1.0 - 0.75 * TerrainProfile.ss(1.3, 1.9, b))
+	var pitch_on := TerrainProfile.ss(0.5, 0.88, b) * (1.0 - 0.85 * TerrainProfile.ss(1.15, 1.6, b))
 	pitch_on *= TerrainProfile.ss(1.2, 2.6, depth)
 	return {
 		"depth": depth, "shoal": shoal, "warp_u": warp_u, "wpos": wpos,
@@ -268,7 +269,7 @@ func _scalars_at(x: float, z: float, t: float) -> Dictionary:
 	}
 
 
-func _surface_point(px: float, pz: float, t: float, sc: Dictionary) -> Vector3:
+func _surface_point(px: float, pz: float, t: float, sc: Dictionary, full_y: bool = true) -> Vector3:
 	if count == 0:
 		return Vector3(px, 0.0, pz)
 	if sc.is_empty():
@@ -278,8 +279,8 @@ func _surface_point(px: float, pz: float, t: float, sc: Dictionary) -> Vector3:
 	var q_gain := params.pitch_gain()
 	var t_gain := params.throw_gain()
 	var h_sum := 0.0
-	var drop_sum := 0.0
-	var horiz := Vector2.ZERO
+	var horiz_base := Vector2.ZERO
+	var horiz_pitch := Vector2.ZERO
 	for i in count:
 		var phase := ks[i] * (dir_x[i] * wpos.x + dir_z[i] * wpos.y) - omegas[i] * t + phases[i]
 		var sn := sin(phase)
@@ -289,28 +290,37 @@ func _surface_point(px: float, pz: float, t: float, sc: Dictionary) -> Vector3:
 		var pw: float = pitch_ws[i] if i < pitch_ws.size() else 0.0
 		# Q amplification near the limit: the crest leans forward over the
 		# face (Gerstner pitching). Big components pitch most.
-		var q_eff := qs[i] * (1.0 + q_gain * pitch_on * pw)
-		horiz += Vector2(dir_x[i], dir_z[i]) * (q_eff * a * cs)
-		# Crest throw: pitched crest particles are shoved forward (their
-		# propagation direction) and a little down — the lip aims at the
-		# trough ahead of the face, opening the tube.
-		var crest := maxf(sn, 0.0)
-		crest = crest * crest * crest
-		horiz += Vector2(dir_x[i], dir_z[i]) * (a * t_gain * pitch_on * pw * crest)
-		drop_sum += a * pw * crest * maxf(sn, 0.0)
+		horiz_base += Vector2(dir_x[i], dir_z[i]) * (qs[i] * a * cs)
+		# Per-component Q lean (crest sharpening). The main lip throw is
+		# applied once, below, from the summed surface crest factor so
+		# the whole crest pitches as one sheet.
+		horiz_pitch += Vector2(dir_x[i], dir_z[i]) * (qs[i] * a * cs * q_gain * pitch_on * pw)
 	var total_scale: float = float(sc["shoal"]) * float(sc["limit"]) * float(sc["env"])
 	var h := h_sum * total_scale
+	# Crest factor of the summed surface (0 in troughs, ~1 at the crest
+	# of the total wave). Throw + lip drop key off this, not per-component
+	# phase, so components pitch together as one lip.
+	var cf := clampf((h / maxf(float(sc["hs_loc"]), 0.05) + 0.10) / 0.60, 0.0, 1.0)
+	var cf3 := cf * cf * cf
 	var depth: float = sc["depth"]
 	var shallow_t := 1.0 - TerrainProfile.ss(2.0, 14.0, depth)
 	var stokes := stokes_base() * (0.35 + 0.65 * shallow_t)
 	h += stokes * h * absf(h) / maxf(float(sc["hs_loc"]), 0.05)
-	h -= drop_sum * pitch_on * t_gain * 0.32 * total_scale
+	h -= pitch_on * cf3 * cf3 * cf * cf * t_gain * 0.012 * float(sc["hs_loc"]) * total_scale
 	var sat: float = sc["sat"]
-	horiz *= total_scale * (1.0 - 0.65 * sat)
+	# Saturation damps the base Gerstner motion in the collapsed
+	# breaker, but only lightly damps the pitch/throw: folding the lip
+	# IS the breaking, so saturation must not strangle it.
+	var horiz := horiz_base * total_scale * (1.0 - 0.65 * sat) + horiz_pitch * total_scale * (1.0 - 0.25 * sat)
+	# Lip throw: the pitched crest is shoved forward (propagation
+	# direction) as one sheet, opening the tube over the face.
+	horiz += main_dir * (t_gain * pitch_on * 0.28 * float(sc["hs_loc"]) * cf3) * total_scale * (1.0 - 0.25 * sat)
 	# Horizontal motion dies out at the waterline (the sheet roots to sand).
 	horiz *= 0.15 + 0.85 * TerrainProfile.ss(0.0, 3.0, depth)
 	var wx := px + horiz.x
 	var wz := pz + horiz.y
+	if not full_y:
+		return Vector3(wx, 0.0, wz)
 	# Swash clamp: the sheet can never sink below the seabed. Near shore it
 	# rides up the beach face and recedes — the waterline moves with the waves.
 	var bed := TerrainProfile.seabed_elevation_at(wx, wz, params)
@@ -328,29 +338,30 @@ func _snap_param(p: Vector2, target: Vector2, t: float) -> Array:
 	## Newton-solve param p so the displaced point lands on target (xz).
 	## Returns [point, param, ok]. Needed inside folds where fixed-point
 	## iteration diverges; the numeric 2x2 Jacobian handles the fold.
-	var pt := _surface_point(p.x, p.y, t, {})
-	for it in 3:
+	var pt := _surface_point(p.x, p.y, t, {}, false)
+	for it in 5:
 		var delta := target - Vector2(pt.x, pt.z)
 		if delta.length() < 0.01:
 			break
 		var e := 0.35
-		var px1 := _surface_point(p.x + e, p.y, t, {})
-		var px0 := _surface_point(p.x - e, p.y, t, {})
-		var pz1 := _surface_point(p.x, p.y + e, t, {})
-		var pz0 := _surface_point(p.x, p.y - e, t, {})
+		var px1 := _surface_point(p.x + e, p.y, t, {}, false)
+		var px0 := _surface_point(p.x - e, p.y, t, {}, false)
+		var pz1 := _surface_point(p.x, p.y + e, t, {}, false)
+		var pz0 := _surface_point(p.x, p.y - e, t, {}, false)
 		var j00 := (px1.x - px0.x) / (2.0 * e)
 		var j01 := (pz1.x - pz0.x) / (2.0 * e)
 		var j10 := (px1.z - px0.z) / (2.0 * e)
 		var j11 := (pz1.z - pz0.z) / (2.0 * e)
 		var det := j00 * j11 - j01 * j10
-		if absf(det) < 0.02:
+		if absf(det) < 0.01:
 			break
 		var step := Vector2((j11 * delta.x - j01 * delta.y) / det, (-j10 * delta.x + j00 * delta.y) / det)
-		if step.length() > 3.0:
-			step = step.normalized() * 3.0
+		if step.length() > 2.5:
+			step = step.normalized() * 2.5
 		p += step
-		pt = _surface_point(p.x, p.y, t, {})
-	return [pt, p, Vector2(pt.x, pt.z).distance_to(target) <= 0.3]
+		pt = _surface_point(p.x, p.y, t, {}, false)
+	pt = _surface_point(p.x, p.y, t, {})
+	return [pt, p, Vector2(pt.x, pt.z).distance_to(target) <= 0.35]
 
 
 func _solve_branches(x: float, z: float, t: float) -> Array:
@@ -375,24 +386,53 @@ func _solve_branches(x: float, z: float, t: float) -> Array:
 		return out
 	# Pitching zone: the surface folds. Sweep the parametric line through
 	# the target along propagation, then Newton-snap each candidate that
-	# passes near it and collect the distinct branches.
-	var w := peak_length * 0.13
-	var steps := 21
-	var cand: Array = []
+	# passes near it and collect the distinct branches. The sweep must span
+	# the maximum horizontal displacement (sheets crossing the target can
+	# originate ~0.3L away in param space on heavy waves), so candidates
+	# are greedily thinned to the 8 best-separated nearest ones to bound
+	# the Newton cost.
+	var w: float = maxf(peak_length * 0.28, 8.0)
+	var steps := 45
+	var samples: Array = [] ## [sd, world_dist, param] for every sweep sample
 	for si in steps:
 		var sd := lerpf(-w, w, float(si) / float(steps - 1))
 		var p0 := target + main_dir * sd
-		var pt0 := _surface_point(p0.x, p0.y, t, {})
-		if Vector2(pt0.x, pt0.z).distance_to(target) <= 2.2:
-			cand.append(p0)
-	for p0 in cand:
+		var pt0 := _surface_point(p0.x, p0.y, t, {}, false)
+		var dd := Vector2(pt0.x, pt0.z).distance_to(target)
+		samples.append([sd, dd, p0])
+	# Sheet crossings appear as local minima of world distance along the
+	# sweep. Snap each local minimum (nearest first, capped) — robust
+	# even where the sweep image hovers near the target across a fold.
+	var cand: Array = []
+	var global_i := 0
+	for i in samples.size():
+		if float(samples[i][1]) < float(samples[global_i][1]):
+			global_i = i
+	for i in samples.size():
+		var dd2: float = float(samples[i][1])
+		if dd2 > 6.0:
+			continue
+		var is_min := true
+		if i > 0 and float(samples[i - 1][1]) < dd2:
+			is_min = false
+		if i < samples.size() - 1 and float(samples[i + 1][1]) < dd2:
+			is_min = false
+		if is_min or i == global_i:
+			cand.append(samples[i])
+	cand.sort_custom(func(a: Array, b: Array) -> bool: return float(a[1]) < float(b[1]))
+	var picked: Array = []
+	for r in cand:
+		picked.append(r[2])
+		if picked.size() >= 8:
+			break
+	for p0 in picked:
 		var res := _snap_param(p0, target, t)
 		if not res[2]:
 			continue
 		var pt: Vector3 = res[0]
 		var dup := false
 		for b in out:
-			if absf((b["pt"] as Vector3).y - pt.y) < 0.25:
+			if absf((b["pt"] as Vector3).y - pt.y) < 0.12 or (b["param"] as Vector2).distance_to(res[1]) < 0.8:
 				dup = true
 				break
 		if not dup:
@@ -482,6 +522,7 @@ func sample_at(x: float, z: float, t: float, ref_y: float = INF) -> Dictionary:
 	var param: Vector2 = chosen["param"]
 	out["height"] = cpt.y
 	var sc2 := _scalars_at(param.x, param.y, t)
+	out["pitch_on"] = float(sc2["pitch_on"])
 	var e := 0.5
 	var px1 := _surface_point(param.x + e, param.y, t, sc2)
 	var px0 := _surface_point(param.x - e, param.y, t, sc2)
@@ -499,7 +540,7 @@ func sample_at(x: float, z: float, t: float, ref_y: float = INF) -> Dictionary:
 		if by > cpt.y + 0.05:
 			overhead = maxf(overhead, by - cpt.y)
 	out["overhead"] = overhead
-	out["covered"] = clampf((overhead - 0.7) / 1.2, 0.0, 1.0)
+	out["covered"] = clampf((overhead - 0.6) / 1.0, 0.0, 1.0)
 	return out
 
 
@@ -582,7 +623,8 @@ func apply_to_material(mat: ShaderMaterial, sun_dir: Vector3, sun_color: Color, 
 	mat.set_shader_parameter("u_peak_omega", peak_omega)
 	mat.set_shader_parameter("u_gamma", params.gamma())
 	mat.set_shader_parameter("u_stokes_base", stokes_base())
-	mat.set_shader_parameter("u_pitch", Vector3(params.pitch_gain(), params.throw_gain() * 0.32, params.throw_gain()))
+	mat.set_shader_parameter("u_pitch", Vector3(params.pitch_gain(), params.throw_gain() * 0.012, params.throw_gain()))
+	mat.set_shader_parameter("u_main_dir", main_dir)
 	mat.set_shader_parameter("u_foam_intensity", params.break_intensity)
 	mat.set_shader_parameter("u_group", Vector4(_group_kvec.x, _group_kvec.y, _group_omega, _group_phase))
 	mat.set_shader_parameter("u_group_strength", group_strength())
