@@ -2,7 +2,7 @@ extends CanvasLayer
 ## "Wave Lab 3D" control panel: spectrum / breaking / bathymetry sliders,
 ## presets, camera mode, live read-out. Built in code (scene stays a stub).
 
-signal seed_changed
+signal ocean_changed
 signal camera_mode_requested(mode: int)
 
 const INK := Color(0.09, 0.23, 0.29)
@@ -14,6 +14,10 @@ var params: OceanParams
 var _root: PanelContainer
 var _fab: Button
 var _status_label: Label
+var _ride_state: Label
+var _speed: Label
+var _stats: Label
+var _hint: Label
 var _pause_button: Button
 var _guides_check: CheckBox
 var _shape_option: OptionButton
@@ -121,6 +125,7 @@ func setup(p: OceanParams) -> void:
 		var pname: String = preset_name
 		btn.pressed.connect(func() -> void:
 			params.apply_preset(pname)
+			ocean_changed.emit()
 			refresh_from_params())
 		grid.add_child(btn)
 	outer.add_child(HSeparator.new())
@@ -207,14 +212,14 @@ func setup(p: OceanParams) -> void:
 	random_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	random_btn.pressed.connect(func() -> void:
 		params.wave_seed = int(Time.get_unix_time_from_system()) % 100000 + randi() % 1000
-		seed_changed.emit())
+		ocean_changed.emit())
 	foot_row.add_child(random_btn)
 
-	var help := _make_label("WASD/arrows paddle & steer · Space hop · C camera view · drag mouse orbit · Q/E yaw · Z/X zoom · T/F pitch · H panel · G guide · P pause", 11, Color(0.4, 0.52, 0.56))
+	var help := _make_label("WASD / arrows · Space air · L lineup · C view · drag to orbit · wheel zoom · H panel · G guide · P pause", 11, Color(0.4, 0.52, 0.56))
 	help.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	outer.add_child(help)
 
-	_fab = _make_button("Wave Lab 3D")
+	_fab = _make_button("Wave Lab   [H]")
 	_fab.anchor_left = 1.0
 	_fab.anchor_right = 1.0
 	_fab.anchor_top = 0.0
@@ -227,7 +232,57 @@ func setup(p: OceanParams) -> void:
 	_fab.pressed.connect(func() -> void: set_panel_visible(true))
 	add_child(_fab)
 
+	_build_ride_hud()
 	refresh_from_params()
+
+
+func _build_ride_hud() -> void:
+	var hud := PanelContainer.new()
+	hud.position = Vector2(16, 12)
+	hud.custom_minimum_size.x = 356
+	var style := _box_style(Color(0.015, 0.12, 0.17, 0.9), Color(0.48, 0.94, 0.85))
+	style.set_border_width_all(0)
+	style.border_width_left = 4
+	style.set_corner_radius_all(9)
+	hud.add_theme_stylebox_override("panel", style)
+	add_child(hud)
+	var stack := VBoxContainer.new()
+	hud.add_child(stack)
+	var row := HBoxContainer.new()
+	stack.add_child(row)
+	_ride_state = _make_label("", 21, Color.WHITE)
+	_ride_state.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	row.add_child(_ride_state)
+	_speed = _make_label("", 18, Color(0.5, 1, 0.88))
+	row.add_child(_speed)
+	_stats = _make_label("", 14, Color(0.8, 0.9, 0.95))
+	stack.add_child(_stats)
+	_hint = _make_label("", 15, Color(1.0, 0.86, 0.56))
+	stack.add_child(_hint)
+	stack.add_child(_make_label("L  lineup     C  camera     H  wave lab     P  pause", 12, Color(0.61, 0.8, 0.85)))
+
+
+func update_ride_hud(rider: Surfer3D) -> void:
+	_ride_state.text = "Paused" if params.paused else rider.state_label
+	_speed.text = "%.0f km/h" % rider.speed_kmh()
+	_stats.text = "Wave %d    /    %.1f s    /    %.0f m    /    Best %.0f m" % [
+		rider.wave_count, rider.ride_time, rider.ride_distance, rider.best_distance]
+	if params.paused:
+		_hint.text = "Press P to resume"
+	elif rider.wiped_out:
+		_hint.text = "Recovering…   L for a fresh wave"
+	elif rider.grounded:
+		_hint.text = "S paddle out   ·   L return to the lineup"
+	elif rider.airborne:
+		_hint.text = "Land on the face"
+	elif rider.can_hop:
+		_hint.text = "Space launch   ·   A / D carve   ·   S brake"
+	elif rider.riding:
+		_hint.text = "A / D carve   ·   W trim   ·   S brake"
+	elif rider.can_catch:
+		_hint.text = "Paddle now!   Hold W to catch the wave"
+	else:
+		_hint.text = "Hold W to paddle in   ·   S paddle out"
 
 
 func _section(parent: VBoxContainer, title: String) -> void:

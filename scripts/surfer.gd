@@ -23,11 +23,30 @@ var barrel_time: float = 0.0 ## continuous seconds spent covered by the lip
 var clamp_timer: float = 0.0 ## stall-in-barrel timer before the lip clamps down
 var covered_now: bool = false
 
+# Controls are relative to the swell. Positive X turns the board right.
+const PADDLE_SPEED := 2.8
+var riding := false
+var grounded := false
+var can_catch := false
+var can_hop := false
+var ride_distance := 0.0
+var ride_time := 0.0
+var best_distance := 0.0
+var wave_count := 0
+var _bank := 0.0
+var _crouch := 0.0
+var _catch_time := 0.0
+var _stall_time := 0.0
+var _coast_time := 0.0
+var _air_height := 0.0
+var _normal := Vector3.UP
+
 var _person: Node3D
 var _thigh_f: MeshInstance3D
 var _shin_f: MeshInstance3D
 var _thigh_b: MeshInstance3D
 var _shin_b: MeshInstance3D
+var _shoulders: MeshInstance3D
 var _torso: MeshInstance3D
 var _neck: MeshInstance3D
 var _uarm_f: MeshInstance3D
@@ -41,7 +60,6 @@ var _hand_f: MeshInstance3D
 var _hand_b: MeshInstance3D
 var _foot_f: MeshInstance3D
 var _foot_b: MeshInstance3D
-var _face_sign := 1.0 ## +1 rider faces local +X, -1 mirrored (wave-face side)
 var _wake: CPUParticles3D
 
 
@@ -72,7 +90,7 @@ func _build_visuals() -> void:
 	board.mesh = sm
 	board.scale = Vector3(0.62, 0.14, 2.9)
 	board.position = Vector3(0, 0.02, 0)
-	board.material_override = _mat(Color(0.97, 0.42, 0.3), 0.5)
+	board.material_override = _mat(Color(0.94, 0.22, 0.1), 0.5)
 	add_child(board)
 	var stripe := MeshInstance3D.new()
 	var sb := BoxMesh.new()
@@ -84,8 +102,8 @@ func _build_visuals() -> void:
 
 	_person = Node3D.new()
 	add_child(_person)
-	var skin := _mat(Color(0.95, 0.72, 0.55), 0.7)
-	var shirt := _mat(Color(0.1, 0.55, 0.62), 0.8)
+	var skin := _mat(Color(0.76, 0.43, 0.26), 0.7)
+	var shirt := _mat(Color(0.03, 0.38, 0.51), 0.8)
 	var shorts := _mat(Color(0.16, 0.24, 0.32), 0.85)
 
 	# Limbs are capsule meshes stretched joint-to-joint every frame
@@ -96,6 +114,7 @@ func _build_visuals() -> void:
 	_thigh_b = _limb(0.09, shorts)
 	_shin_b = _limb(0.062, skin)
 	_torso = _limb(0.165, shirt)
+	_shoulders = _limb(0.115, shirt)
 	_neck = _limb(0.055, skin)
 	_uarm_f = _limb(0.055, skin)
 	_forearm_f = _limb(0.047, skin)
@@ -130,7 +149,7 @@ func _build_visuals() -> void:
 
 	# Wake spray while riding.
 	_wake = CPUParticles3D.new()
-	_wake.amount = 40
+	_wake.amount = 80
 	_wake.lifetime = 0.55
 	_wake.emitting = false
 	_wake.local_coords = false
@@ -140,8 +159,8 @@ func _build_visuals() -> void:
 	_wake.initial_velocity_min = 1.5
 	_wake.initial_velocity_max = 3.5
 	_wake.gravity = Vector3(0, -9.0, 0)
-	_wake.scale_amount_min = 0.06
-	_wake.scale_amount_max = 0.16
+	_wake.scale_amount_min = 0.025
+	_wake.scale_amount_max = 0.08
 	_wake.color = Color(1, 1, 1, 0.75)
 	var dm := SphereMesh.new()
 	dm.radius = 0.5
@@ -250,8 +269,8 @@ func _stand_joints() -> Dictionary:
 	j["chest"] = Vector3(0.05, 1.16, 0.02)
 	j["neck"] = Vector3(0.08, 1.32, 0.0)
 	j["head"] = Vector3(0.09, 1.50, -0.01)
-	j["sh_f"] = Vector3(0.06, 1.28, -0.26)
-	j["sh_b"] = Vector3(0.06, 1.28, 0.30)
+	j["sh_f"] = Vector3(0.06, 1.17, -0.22)
+	j["sh_b"] = Vector3(0.06, 1.17, 0.25)
 	j["elb_f"] = Vector3(0.17, 1.00, -0.58)
 	j["hand_f"] = Vector3(0.25, 0.80, -0.84)
 	j["elb_b"] = Vector3(0.03, 1.02, 0.60)
@@ -259,152 +278,217 @@ func _stand_joints() -> Dictionary:
 	return j
 
 
+func return_to_lineup(t: float) -> void:
+	# Look for a shoulder that a short paddle will reach. Keep ocean time
+	# running so successive attempts see different waves in the same set.
+	var best := -INF
+	pos = Vector3(0.0, 0.0, TerrainProfile.shore_z_at(0.0, params) - 65.0)
+	for x in [-25.0, 0.0, 25.0, -50.0, 50.0, -75.0, 75.0]:
+		var shore := TerrainProfile.shore_z_at(x, params)
+		var outside := maxf(spectrum.break_u_at(x), 24.0)
+		for extra in [12.0, 24.0]:
+			var start := Vector2(x, shore - outside - extra)
+			var aim := start + spectrum.main_dir * 4.0
+			var s := spectrum.sample_at(aim.x, aim.y, t + 1.8, 0.0)
+			var n: Vector3 = s.normal
+			var face := Vector2(n.x, n.z).dot(spectrum.main_dir)
+			var quality := clampf(face, -0.3, 0.3) - absf(s.height / s.hs_local - 0.08) * 0.4
+			quality -= absf(s.break_index - 0.85) * 0.25 + float(s.covered)
+			if quality > best and n.y > 0.35:
+				best = quality
+				pos = Vector3(start.x, 0.0, start.y)
+	_end_ride()
+	wiped_out = false
+	wipe_timer = 0.0
+	vel = Vector2.ZERO
+	ride_factor = 0.0
+	_crouch = 0.0
+	_bank = 0.0
+	grounded = false
+	covered_now = false
+	state_label = "Lineup"
+	var surface := spectrum.sample_at(pos.x, pos.z, t, 0.0)
+	last_h = surface.height
+	_normal = surface.normal
+	_refresh_visual(t, 1.0)
+	if is_inside_tree():
+		_wake.restart()
+		_wake.emitting = false
 
 
 func request_hop() -> void:
-	if airborne or wiped_out:
+	if not can_hop or params.paused:
 		return
-	if ride_factor > 0.35 and vel.length() > 7.0:
-		airborne = true
-		air_vy = 4.6
-		air_y = 0.0
+	can_hop = false
+	airborne = true
+	_air_height = last_h
+	air_vy = 3.2
 
 
-func update_physics(dt: float, input_world: Vector2, t: float) -> void:
-	if params == null or spectrum == null:
+func _end_ride() -> void:
+	riding = false
+	can_catch = false
+	can_hop = false
+	airborne = false
+	air_y = 0.0
+	air_vy = 0.0
+	_catch_time = 0.0
+	_stall_time = 0.0
+	_coast_time = 0.0
+	barrel_time = 0.0
+	clamp_timer = 0.0
+
+
+func _wipeout(reason: String) -> void:
+	_end_ride()
+	wiped_out = true
+	wipe_timer = 2.4
+	state_label = reason
+
+
+func update_physics(dt: float, controls: Vector2, t: float) -> void:
+	_wake.speed_scale = 0.0 if params.paused else params.sim_speed
+	if dt <= 0.0 or params.paused:
 		return
-	var steps := maxi(1, int(ceil(dt / (1.0 / 120.0))))
+	var steps := maxi(1, ceili(dt * 60.0))
 	var sdt := dt / float(steps)
-	for s in steps:
-		_step(sdt, input_world, t)
+	for i in steps:
+		_step(sdt, controls, t - (steps - i - 1) * sdt)
 	_refresh_visual(t, dt)
 
 
-func _step(dt: float, input_world: Vector2, t: float) -> void:
-	var shore := TerrainProfile.shore_z_at(pos.x, params)
-	var depth := TerrainProfile.physics_depth_at(pos.x, pos.z, params)
-	var smp := spectrum.sample_at(pos.x, pos.z, t, last_h)
-	var h: float = smp["height"]
-	var nrm: Vector3 = smp["normal"]
-	last_h = h
-	covered_now = float(smp["covered"]) > 0.25
-	# Beached on the swash tongue: sheet thinner than the board's draft.
-	var thick := h - TerrainProfile.seabed_elevation_at(pos.x, pos.z, params)
-	var grounded := thick < 0.2 and depth < 0.05 ## 0.15 = clamp floor (dry sheet)
-	var grad := Vector2(-nrm.x / maxf(nrm.y, 0.25), -nrm.z / maxf(nrm.y, 0.25))
-	var slope_mag := grad.length()
-	var speed := vel.length()
-	var break_idx := spectrum.break_index_at(pos.x, pos.z, t)
-	var crest_n := spectrum.crest_norm_at(pos.x, pos.z, t)
-
+func _step(dt: float, controls: Vector2, t: float) -> void:
+	# Advance to the new contact point before sampling. Use this same
+	# branch for forces, pose, takeoff and lip clearance.
+	var prev := pos
+	pos.x += vel.x * dt
+	pos.z += vel.y * dt
+	_clamp_to_ocean(TerrainProfile.shore_z_at(pos.x, params))
+	var s := spectrum.sample_at(pos.x, pos.z, t, last_h)
+	last_h = s.height
+	_normal = s.normal
+	covered_now = s.covered > 0.25
+	grounded = s.depth < 0.25 and last_h - TerrainProfile.seabed_elevation_at(pos.x, pos.z, params) < 0.22
+	ride_factor = move_toward(ride_factor, float(riding), dt * 2.6)
+	var lean := controls.x if riding and not airborne else 0.0
+	_bank = lerpf(_bank, lean, 1.0 - exp(-dt * 8.0))
+	var tuck := riding and (controls.y > 0.0 or covered_now or airborne)
+	_crouch = move_toward(_crouch, float(tuck), dt * 4.0)
 	if wiped_out:
 		wipe_timer -= dt
-		# Whitewash carries the board shoreward while they tumble.
-		var wash_dir := spectrum.main_dir
-		vel += wash_dir * 3.5 * dt
-		vel *= exp(-1.4 * dt)
-		pos.x += vel.x * dt
-		pos.z += vel.y * dt
-		_clamp_to_ocean(shore)
+		vel = vel.lerp(spectrum.main_dir * 1.8, 1.0 - exp(-dt * 1.8))
 		if wipe_timer <= 0.0:
 			wiped_out = false
 			vel = Vector2.ZERO
-		ride_factor = lerpf(ride_factor, 0.0, clampf(dt * 3.0, 0.0, 1.0))
-		state_label = "Wiped out!"
+			state_label = "Recovered"
 		return
 
-	# --- thrust --------------------------------------------------------------
-	var paddle_accel := 7.5
-	var input_len := input_world.length()
-	if input_len > 0.001:
-		var wish := input_world / input_len * minf(input_len, 1.0)
-		var riding_boost := 1.0
-		# gentle directional wander while paddling (stroke_phase is the clock)
-		var sway := sin(stroke_phase * 0.21) * 0.35 * (1.0 - ride_factor)
-		vel += wish.rotated(sway) * paddle_accel * riding_boost * dt
-		if input_len > 0.1:
-			stroke_phase += dt * (4.0 + speed * 0.55)
-
-	# --- gravity down the face ----------------------------------------------
-	var gravity_factor := 0.28 + 0.4 * ride_factor
-	var slope_accel := -grad * 9.81 * gravity_factor
-	if slope_accel.length() > 7.5:
-		slope_accel = slope_accel.normalized() * 7.5
-	if not airborne:
-		vel += slope_accel * dt
-
-	# --- surf-zone current -----------------------------------------------------
-	if depth > 0.2 and depth < spectrum.break_depth + 1.5 and break_idx > 0.8:
-		vel += spectrum.main_dir * 1.6 * dt
-
-	# --- drag --------------------------------------------------------------------
-	var base_drag := 0.5
-	if ride_factor > 0.4:
-		base_drag = 0.16 + 0.004 * speed
-	elif airborne:
-		base_drag = 0.05
-	vel -= vel * (base_drag + 0.012 * speed) * dt
-	if grounded and not airborne:
-		vel *= exp(-3.2 * dt)
+	if riding:
+		ride_distance += pos.distance_to(prev)
+		ride_time += dt
+		best_distance = maxf(best_distance, ride_distance)
 	if airborne:
-		vel -= vel * 0.05 * dt
-
-	# --- wipeout -----------------------------------------------------------------
-	if not airborne and not covered_now and break_idx > 1.32 and crest_n > 0.84 and speed < 8.0:
-		wiped_out = true
-		wipe_timer = 2.4
-		state_label = "Wiped out!"
-		return
-
-	pos.x += vel.x * dt
-	pos.z += vel.y * dt
-	_clamp_to_ocean(shore)
-
-	# --- hopping -------------------------------------------------------------------
-	if airborne:
-		air_vy -= 15.0 * dt
-		air_y += air_vy * dt
-		if air_y <= 0.0:
-			air_y = 0.0
-			airborne = false
-			air_vy = 0.0
-
-	# --- ride detection --------------------------------------------------------------
-	var target_ride := 0.0
-	if not airborne and crest_n > 0.18 and slope_mag > 0.20:
-		target_ride = clampf((slope_mag - 0.20) / 0.35, 0.0, 1.0) * clampf(speed / 9.0, 0.0, 1.0)
-	ride_factor = lerpf(ride_factor, target_ride, clampf(dt * 4.0, 0.0, 1.0))
-	# --- barrel ------------------------------------------------------------------
-	if covered_now and ride_factor > 0.25 and not airborne:
-		barrel_time += dt
-		if vel.length() > 2.2:
-			clamp_timer = 0.0
-		else:
-			clamp_timer += dt
-			if clamp_timer > 0.8:
-				wiped_out = true
-				wipe_timer = 2.4
-				barrel_time = 0.0
-				clamp_timer = 0.0
-				state_label = "Clamped by the lip!"
-				return
-	else:
-		barrel_time = 0.0
-		clamp_timer = maxf(clamp_timer - dt * 2.0, 0.0)
-	if wiped_out:
-		state_label = "Wiped out!"
-	elif airborne:
-		state_label = "Airborne!"
-	elif covered_now and ride_factor > 0.25:
-		state_label = "In the barrel  %.1f s" % barrel_time
-	elif grounded and speed < 0.8:
+		air_vy -= 9.81 * dt
+		_air_height += air_vy * dt
+		air_y = maxf(0.0, _air_height - last_h)
+		if air_y > 0.0:
+			state_label = "Airborne"
+			return
+		airborne = false
+		if air_vy < -6.0 or _normal.y < 0.35:
+			_wipeout("Hard landing")
+			return
+		vel *= 0.91
+	if grounded:
+		_end_ride()
+		vel = vel.lerp(-spectrum.main_dir * maxf(-controls.y, 0.0), 1.0 - exp(-dt * 6.0))
 		state_label = "Beached"
-	elif ride_factor > 0.45:
-		state_label = "Riding!"
-	elif h > 0.4:
-		state_label = "Catching…"
+		return
+
+	var downhill := Vector2(_normal.x, _normal.z) * maxf(_normal.y, 0.0)
+	var face := downhill.dot(spectrum.main_dir)
+	var elevation := last_h / maxf(s.hs_local, 0.01)
+	if not covered_now and s.break_index > 1.25 and elevation > 0.42 and vel.length() < 4.5:
+		_wipeout("Caught by the lip")
+		return
+	if not riding:
+		_paddle(dt, controls, downhill, face, elevation, s)
+		return
+	_ride(dt, controls, downhill, face, elevation, s)
+
+
+func _paddle(dt: float, controls: Vector2, downhill: Vector2, face: float, elevation: float, s: Dictionary) -> void:
+	var swell := spectrum.main_dir
+	var wish := (swell * controls.y + swell.rotated(PI / 2.0) * controls.x).limit_length()
+	stroke_phase += dt * 6.0 * wish.length()
+	var stroke := PADDLE_SPEED + 0.25 * sin(stroke_phase * 2.0)
+	vel = vel.lerp(wish * stroke + downhill * 1.3, 1.0 - exp(-dt * 2.2))
+
+	# Require a sustained shore-facing slope near the break and forward
+	# strokes. Chop, the back of a wave and idle drift cannot pop you up.
+	can_catch = s.depth > 0.65 and s.break_index > 0.46 and face > 0.065 \
+		and elevation > -0.13 and not covered_now and _normal.y > 0.35
+	if can_catch and controls.y > 0.0 and vel.dot(swell) > 1.45 and vel.length() < 3.6:
+		_catch_time += dt
 	else:
-		state_label = "Paddling"
+		_catch_time = maxf(0.0, _catch_time - dt * 2.0)
+	state_label = "Paddling" if wish.length() > 0.0 else "Lineup"
+	if _catch_time >= 0.12:
+		riding = true
+		can_catch = false
+		wave_count += 1
+		ride_distance = 0.0
+		ride_time = 0.0
+		state_label = "Takeoff"
+
+
+func _ride(dt: float, controls: Vector2, downhill: Vector2, face: float, elevation: float, s: Dictionary) -> void:
+	# Fins resist sideslip. Banking redirects momentum with a turn cost.
+	# Project gravity along the rail, so climbing spends speed.
+	var speed := vel.length()
+	var turn := _bank * clampf(speed * 0.42, 0.0, 1.85)
+	var heading := vel.normalized().rotated(turn * dt)
+	var gravity := 9.81 * downhill.dot(heading)
+	var drag := 0.085 + 0.012 * speed + 0.12 * _bank * _bank
+	drag *= 1.0 - 0.32 * _crouch
+	drag += maxf(-controls.y, 0.0) * 0.95
+
+	# The moving face can carry a board up to the local wave speed.
+	# Angling across it gives more room to accelerate before outrunning it.
+	var wave_speed := spectrum.peak_omega / spectrum.peak_k * sqrt(tanh(spectrum.peak_k * s.depth))
+	var along := heading.dot(spectrum.main_dir)
+	var support := smoothstep(0.0, 0.15, face) * smoothstep(-0.32, -0.05, elevation)
+	var wash := smoothstep(1.0, 1.45, s.break_index) * smoothstep(-0.08, 0.16, elevation)
+	var drive := maxf(support, wash * 0.65) * smoothstep(-0.2, 0.45, along)
+	var push := clampf((wave_speed - speed * along) * 2.8, 0.0, 5.0) * drive
+	speed = clampf(speed + (gravity + push - drag * speed) * dt, 0.0, 14.0)
+	vel = heading * speed
+
+	can_hop = speed > 4.0 and ride_factor > 0.9 and elevation > 0.08 and not covered_now
+	barrel_time = barrel_time + dt if covered_now else 0.0
+	clamp_timer = clamp_timer + dt if covered_now and speed < 2.2 else 0.0
+	_stall_time = _stall_time + dt if speed < 2.1 else 0.0
+	# Let the rider cross a trough or finish a cutback, but don't
+	# count a long glide out behind the wave as part of the ride.
+	if drive > 0.08 or covered_now:
+		_coast_time = 0.0
+	else:
+		_coast_time += dt
+	if clamp_timer > 0.8:
+		_wipeout("Clamped by the lip")
+	elif _coast_time > 2.5 or _stall_time > 0.9:
+		_end_ride()
+		state_label = "Wave finished"
+	elif covered_now:
+		state_label = "In the barrel  %.1f s" % barrel_time
+	elif ride_time < 0.6:
+		state_label = "Takeoff"
+	elif controls.y < 0.0:
+		state_label = "Braking"
+	elif absf(_bank) > 0.4:
+		state_label = "Carving"
+	else:
+		state_label = "Trimming" if controls.y > 0.0 else "Riding"
 
 
 func _clamp_to_ocean(shore: float) -> void:
@@ -415,13 +499,16 @@ func _clamp_to_ocean(shore: float) -> void:
 
 
 func _refresh_visual(t: float, dt: float) -> void:
-	var smp := spectrum.sample_at(pos.x, pos.z, t, last_h)
-	var h: float = smp["height"]
-	var nrm: Vector3 = smp["normal"]
-	var y := h + air_y
+	var nrm := _normal
+	# Keep the board upright when the sampled sheet curls overhead.
+	if nrm.y < 0.5:
+		nrm = Vector3(nrm.x, 0.65, nrm.z).normalized()
+	if airborne:
+		nrm = Vector3.UP
+	var y := last_h + air_y
 	if wiped_out:
 		y += sin(t * 9.0) * 0.12 - 0.25
-	global_position = Vector3(pos.x, y, pos.z)
+	position = Vector3(pos.x, y, pos.z)
 
 	# Orientation: face travel direction (or shore when slow), up = surface.
 	var speed := vel.length()
@@ -434,39 +521,37 @@ func _refresh_visual(t: float, dt: float) -> void:
 	if fwd_flat.length() < 0.05:
 		fwd_flat = fwd3
 	var desired := Basis.looking_at(fwd_flat.normalized(), nrm)
+	desired *= Basis(Vector3.FORWARD, _bank * ride_factor * 0.34)
 	if wiped_out:
 		desired = desired * Basis(Vector3(1, 0, 0), sin(t * 5.0) * 0.9)
 	var target_q := desired.get_rotation_quaternion()
-	var cur_q := global_transform.basis.get_rotation_quaternion()
+	var cur_q := basis.get_rotation_quaternion()
 	var w := clampf(dt * (6.0 if speed > 0.6 else 2.5), 0.0, 1.0)
-	global_transform.basis = Basis(cur_q.slerp(target_q, w))
+	basis = Basis(cur_q.slerp(target_q, w))
 
 	# Pose: blend prone paddling <-> sideways standing stance by
 	# ride_factor (joints in board space, feet planted on the deck).
-	# Facing mirrors toward the wave face (uphill of the surface).
 	var ride := ride_factor
 	if airborne:
 		ride = 1.0
 	if wiped_out:
 		ride = 0.0
-	var up_face := Vector3(-nrm.x, 0.0, -nrm.z)
-	if up_face.length() > 0.12:
-		var fl: Vector3 = global_transform.basis.inverse() * up_face.normalized()
-		if absf(fl.x) > 0.25:
-			var tgt := 1.0 if fl.x >= 0.0 else -1.0
-			_face_sign = lerpf(_face_sign, tgt, clampf(dt * 3.0, 0.0, 1.0))
+	# Keep a fixed stance through cutbacks instead of mirroring the rider.
 	var prone := _prone_joints()
 	var stand := _stand_joints()
 	var j := {}
+	var bend := maxf(_crouch, absf(_bank) * 0.65) * ride
 	for k in stand.keys():
 		var v: Vector3 = (prone[k] as Vector3).lerp(stand[k] as Vector3, ride)
-		v.x *= _face_sign
+		v.y -= maxf(v.y - 0.14, 0.0) * 0.28 * bend
+		v.x += _bank * ride * maxf(v.y - 0.2, 0.0) * 0.15
 		j[k] = v
 	_place_limb(_thigh_f, j["hip_f"], j["knee_f"])
 	_place_limb(_shin_f, j["knee_f"], j["foot_f"])
 	_place_limb(_thigh_b, j["hip_b"], j["knee_b"])
 	_place_limb(_shin_b, j["knee_b"], j["foot_b"])
 	_place_limb(_torso, j["pelvis"], j["chest"])
+	_place_limb(_shoulders, j["sh_f"], j["sh_b"])
 	_place_limb(_neck, j["chest"], j["head"])
 	_place_limb(_uarm_f, j["sh_f"], j["elb_f"])
 	_place_limb(_forearm_f, j["elb_f"], j["hand_f"])
@@ -475,11 +560,11 @@ func _refresh_visual(t: float, dt: float) -> void:
 	_pelvis_mesh.position = j["pelvis"]
 	_pelvis_mesh.scale = Vector3(0.36, 0.24, 0.32)
 	_head_mesh.position = j["head"]
-	_hair_mesh.position = (j["head"] as Vector3) + Vector3(-0.045 * _face_sign * ride, 0.055, 0.05 * (1.0 - ride))
+	_hair_mesh.position = (j["head"] as Vector3) + Vector3(-0.045 * ride, 0.055, 0.05 * (1.0 - ride))
 	_hair_mesh.scale = Vector3(1.06, 0.75, 1.06)
 	_hand_f.position = j["hand_f"]
 	_hand_b.position = j["hand_b"]
-	var foot_fwd := (Vector3(_face_sign, 0.0, 0.0) * ride + Vector3(0.0, 0.0, 1.0) * (1.0 - ride)).normalized()
+	var foot_fwd := (Vector3(1.0, 0.0, 0.0) * ride + Vector3(0.0, 0.0, 1.0) * (1.0 - ride)).normalized()
 	_place_foot(_foot_f, j["foot_f"], foot_fwd)
 	_place_foot(_foot_b, j["foot_b"], foot_fwd)
 	if wiped_out:
@@ -488,7 +573,8 @@ func _refresh_visual(t: float, dt: float) -> void:
 	else:
 		_person.rotation.x = 0.0
 		_person.position.y = 0.0
-	_wake.emitting = ride_factor > 0.4 and speed > 6.0 and not airborne
+	_wake.direction = Vector3(-_bank, 0.4 + absf(_bank) * 0.6, 1.0)
+	_wake.emitting = is_inside_tree() and riding and speed > 3.4 and not airborne
 
 func speed_kmh() -> float:
 	return vel.length() * 3.6

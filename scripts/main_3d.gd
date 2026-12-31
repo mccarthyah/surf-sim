@@ -1,5 +1,5 @@
 extends Node3D
-## Surf Sim — 3D ocean & beach (milestone 2).
+## Surf Sim — 3D surfing and wave lab.
 ##
 ## Real-time 3D scene driven by physics:
 ##   * TerrainProfile  — procedural bathymetry (sandbar, rip channel,
@@ -59,7 +59,10 @@ var _cam_target_smooth := Vector3(0, 1, -20)
 var _cam_snap: bool = true
 var _orbit_dragging: bool = false
 var _orbit_btns: int = 0
-var _prev_space: bool = false
+var _lineup_pending := false
+var _follow_angle := 0.0
+var _track := PackedVector4Array()
+var _next_track_sample := 0.0
 
 
 # ---------------------------------------------------------------------------
@@ -89,55 +92,25 @@ func _ready() -> void:
 
 	surfer = Surfer3D.new()
 	add_child(surfer)
-	var start_z := TerrainProfile.shore_z_at(-25.0, params) - 105.0
-	surfer.setup(params, spectrum, Vector3(-25, 0, start_z))
+	surfer.setup(params, spectrum, Vector3.ZERO)
+	surfer.return_to_lineup(sim_time)
+	_update_wake()
 
 	panel = CanvasLayer.new()
 	panel.set_script(load(UI_PANEL_SCRIPT))
 	add_child(panel)
-	panel.connect("seed_changed", _randomize_seed)
+	panel.connect("ocean_changed", _queue_lineup)
 	panel.connect("camera_mode_requested", _set_camera_mode)
 	panel.call("setup", params)
-	_build_title_badge()
+	panel.call("set_panel_visible", false)
+	panel.call("update_ride_hud", surfer)
+	_set_camera_mode(1)
+	_update_camera(0.0)
 
 	_apply_sun()
 	_apply_water_uniforms()
 	_refresh_signatures()
 	_update_guides()
-
-
-func _build_title_badge() -> void:
-	var layer := CanvasLayer.new()
-	add_child(layer)
-	var badge := PanelContainer.new()
-	badge.offset_left = 12.0
-	badge.offset_top = 12.0
-	badge.offset_right = 360.0
-	badge.offset_bottom = 66.0
-	var style := StyleBoxFlat.new()
-	style.bg_color = Color(0.03, 0.3, 0.4, 0.82)
-	style.border_color = Color(1, 1, 1, 0.35)
-	style.set_border_width_all(1)
-	style.set_corner_radius_all(14)
-	style.content_margin_left = 14.0
-	style.content_margin_right = 14.0
-	style.content_margin_top = 8.0
-	style.content_margin_bottom = 8.0
-	badge.add_theme_stylebox_override("panel", style)
-	layer.add_child(badge)
-	var vb := VBoxContainer.new()
-	vb.add_theme_constant_override("separation", 0)
-	badge.add_child(vb)
-	var title := Label.new()
-	title.text = "SURF SIM 3D"
-	title.add_theme_font_size_override("font_size", 18)
-	title.add_theme_color_override("font_color", Color.WHITE)
-	vb.add_child(title)
-	var sub := Label.new()
-	sub.text = "WASD paddle · Space hop · drag mouse / Q E orbit · C camera · wheel zoom"
-	sub.add_theme_font_size_override("font_size", 11)
-	sub.add_theme_color_override("font_color", Color(0.78, 0.92, 0.97))
-	vb.add_child(sub)
 
 
 func _std_mat(color: Color, rough: float = 0.9, metallic: float = 0.0) -> StandardMaterial3D:
@@ -247,7 +220,7 @@ func _apply_sun() -> void:
 	if _sun_light != null:
 		_sun_light.look_at_from_position(Vector3.ZERO, -_sun_dir, Vector3.UP)
 		_sun_light.light_color = _sun_color
-		_sun_light.light_energy = lerpf(0.95, 1.3, sin(st * PI))
+		_sun_light.light_energy = lerpf(0.78, 1.05, sin(st * PI))
 	if _sky_mat != null:
 		_sky_mat.sky_top_color = pal["sky_top"]
 		_sky_mat.sky_horizon_color = pal["sky_hor"]
@@ -711,7 +684,7 @@ func _process(delta: float) -> void:
 	if _self_test_done:
 		return
 	_raw_time += delta
-	var sdt := 0.0 if params.paused else delta * params.sim_speed
+	var sdt := 0.0 if params.paused else minf(delta, 0.1) * params.sim_speed
 	sim_time += sdt
 
 	# Parameter signatures -> spectrum / terrain / sun refresh.
@@ -731,6 +704,11 @@ func _process(delta: float) -> void:
 		_rebuild_decor()
 		_apply_water_uniforms()
 		_guide_timer = 0.0
+	if _lineup_pending:
+		_lineup_pending = false
+		surfer.return_to_lineup(sim_time)
+		_track.clear()
+		_cam_snap = true
 	if absf(params.sun_time - _sun_sig) > 0.0005:
 		_apply_sun()
 
@@ -742,13 +720,8 @@ func _process(delta: float) -> void:
 		_ocean_mat.set_shader_parameter("u_group_strength", spectrum.group_strength())
 		_ocean_mat.set_shader_parameter("u_stokes_base", spectrum.stokes_base())
 
-	# Surfer input (camera-relative WASD / arrows).
-	var input_vec := _read_move_input()
-	var space_now := Input.is_physical_key_pressed(KEY_SPACE)
-	if space_now and not _prev_space:
-		surfer.request_hop()
-	_prev_space = space_now
-	surfer.update_physics(sdt, input_vec, sim_time)
+	surfer.update_physics(sdt, _read_move_input(), sim_time)
+	_update_wake()
 
 	# Ambience: clouds drift, palms sway, buoys bob on the physics surface.
 	for c in _clouds:
@@ -766,9 +739,10 @@ func _process(delta: float) -> void:
 		var bphase: float = b["phase"]
 		var bx := anchor.x + sin(sim_time * 0.05 + bphase) * 3.0
 		var bz := anchor.z + cos(sim_time * 0.04 + bphase) * 2.0
-		var by := spectrum.height_at(bx, bz, sim_time) + 0.05
+		var sample := spectrum.sample_at(bx, bz, sim_time)
+		var by: float = sample.height + 0.05
 		bnode.global_position = Vector3(bx, by, bz)
-		var bn := spectrum.normal_at(bx, bz, sim_time)
+		var bn: Vector3 = sample.normal
 		var bfwd := Vector3(spectrum.main_dir.x, 0, spectrum.main_dir.y)
 		var bflat := bfwd - bn * bfwd.dot(bn)
 		if bflat.length() > 0.05:
@@ -787,25 +761,34 @@ func _process(delta: float) -> void:
 	_update_camera(delta)
 
 	_status_timer += delta
-	if _status_timer > 0.12:
+	if _status_timer > 0.08:
 		_status_timer = 0.0
-		if panel != null:
+		panel.call("update_ride_hud", surfer)
+		if panel.call("is_panel_visible"):
 			panel.call("set_status", _status_text())
 
 
+func _update_wake() -> void:
+	var board := surfer.position
+	var nose := -surfer.basis.z
+	var tail := board - nose * 0.85
+	var strength := 0.0 if surfer.airborne else smoothstep(0.4, 5.0, surfer.vel.length())
+	var point := Vector4(tail.x, tail.y, tail.z, strength)
+	if _track.is_empty():
+		_track.resize(10)
+		_track.fill(point)
+	if sim_time >= _next_track_sample:
+		for i in range(_track.size() - 1, 0, -1):
+			_track[i] = _track[i - 1]
+		_next_track_sample = sim_time + 0.09
+	_track[0] = point
+	_ocean_mat.set_shader_parameter("u_board", board)
+	_ocean_mat.set_shader_parameter("u_heading", Vector2(nose.x, nose.z).normalized())
+	_ocean_mat.set_shader_parameter("u_track", _track)
+
+
 func _read_move_input() -> Vector2:
-	if _camera == null:
-		return Vector2.ZERO
-	var fwd3 := -_camera.global_transform.basis.z
-	fwd3.y = 0.0
-	if fwd3.length() < 0.01:
-		fwd3 = Vector3(0, 0, 1)
-	fwd3 = fwd3.normalized()
-	var right3 := _camera.global_transform.basis.x
-	right3.y = 0.0
-	if right3.length() < 0.01:
-		right3 = Vector3.RIGHT
-	right3 = right3.normalized()
+	# Steering shouldn't change when the camera turns or orbits.
 	var along := 0.0
 	var strafe := 0.0
 	if Input.is_physical_key_pressed(KEY_W) or Input.is_physical_key_pressed(KEY_UP):
@@ -816,14 +799,11 @@ func _read_move_input() -> Vector2:
 		strafe += 1.0
 	if Input.is_physical_key_pressed(KEY_A) or Input.is_physical_key_pressed(KEY_LEFT):
 		strafe -= 1.0
-	var v := Vector2(right3.x, right3.z) * strafe + Vector2(fwd3.x, fwd3.z) * along
-	if v.length() > 1.0:
-		v = v.normalized()
-	return v
+	return Vector2(strafe, along)
 
 
 func _status_text() -> String:
-	var hgt := spectrum.height_at(surfer.pos.x, surfer.pos.z, sim_time)
+	var hgt := surfer.last_h
 	var prefix := "PAUSED · " if params.paused else ""
 	var cam: String = ["Overview cam", "Follow cam", "Side cam"][_cam_mode]
 	return "%s%s · %.0f km/h · face %.1f m\nHs %.1f m · Tp %.1f s · L %.0f m · gamma %.2f · break %.0f m out · %s" % [
@@ -838,9 +818,9 @@ func _status_text() -> String:
 # ---------------------------------------------------------------------------
 
 func _wave_signature() -> String:
-	return "%d|%.3f|%.2f|%.1f|%.3f|%.3f" % [
-		params.wave_seed, params.wave_height_m, params.swell_period_s,
-		params.wave_direction_deg, params.steepness, params.wind,
+	return _terrain_signature() + "|%.3f|%.2f|%.1f|%.3f|%.3f|%d|%.3f" % [
+		params.wave_height_m, params.swell_period_s,
+		params.wave_direction_deg, params.steepness, params.wind, params.break_shape, params.curl_pitch,
 	]
 
 
@@ -864,8 +844,8 @@ func _set_camera_mode(m: int) -> void:
 	match m:
 		1: # chase: behind the surfer, looking shoreward at the incoming break
 			_cam_yaw = 0.0
-			_cam_pitch = 0.30
-			_cam_dist = 9.5
+			_cam_pitch = 0.31
+			_cam_dist = 7.0
 		2: # side profile: alongside the surfer so the pitching lip reads in profile
 			_cam_yaw = 1.45
 			_cam_pitch = 0.14
@@ -896,15 +876,9 @@ func _poll_camera_keys(delta: float) -> void:
 		_cam_dist = clampf(_cam_dist * exp(1.4 * delta), 6.0, 420.0)
 
 
-func _randomize_seed() -> void:
-	params.wave_seed = int(Time.get_unix_time_from_system()) % 100000 + randi() % 1000
-	spectrum.build(params)
-	_apply_water_uniforms()
-	_build_terrain()
-	_rebuild_decor()
-	_refresh_signatures()
-	_guide_timer = 0.0
-	_update_guides()
+func _queue_lineup() -> void:
+	# Wait until the new spectrum and break location are available.
+	_lineup_pending = true
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -917,9 +891,9 @@ func _unhandled_input(event: InputEvent) -> void:
 				_orbit_btns &= ~(1 << int(mb.button_index))
 			_orbit_dragging = _orbit_btns != 0
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_UP:
-			_cam_dist = clampf(_cam_dist * 0.9, 8.0, 420.0)
+			_cam_dist = clampf(_cam_dist * 0.9, 6.0, 420.0)
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
-			_cam_dist = clampf(_cam_dist * 1.1, 8.0, 420.0)
+			_cam_dist = clampf(_cam_dist * 1.1, 6.0, 420.0)
 	elif event is InputEventMouseMotion and _orbit_dragging:
 		var mm := event as InputEventMouseMotion
 		_cam_yaw -= mm.relative.x * 0.005
@@ -944,19 +918,34 @@ func _unhandled_input(event: InputEvent) -> void:
 					if panel != null:
 						panel.call("refresh_from_params")
 				KEY_R:
-					_randomize_seed()
+					params.wave_seed = randi_range(1, 100000)
+					_queue_lineup()
+				KEY_L:
+					_queue_lineup()
+				KEY_SPACE:
+					surfer.request_hop()
 
 
 func _update_camera(delta: float) -> void:
 	if _camera == null:
 		return
-	var target := Vector3(0, 1, -20)
-	if _cam_mode != 0 and surfer != null:
-		target = surfer.global_position + Vector3(0, 1.4, 0)
+	var target := Vector3(surfer.pos.x, 1.0, surfer.pos.z + 16.0)
+	var yaw := _cam_yaw
+	if _cam_mode != 0:
+		target = surfer.position + Vector3.UP * 0.85
+	if _cam_mode == 1:
+		# Look into the turn without swinging all the way round on a cutback.
+		var swell := spectrum.main_dir
+		var angle := 0.0
+		if surfer.riding:
+			angle = clampf(swell.angle_to(surfer.vel), -1.5, 1.5) * 0.62
+			target += Vector3(surfer.vel.x, 0, surfer.vel.y) * 0.22
+		_follow_angle = angle if _cam_snap else lerpf(_follow_angle, angle, 1.0 - exp(-delta * 3.5))
+		yaw += Vector2.DOWN.angle_to(swell) + _follow_angle
 	var offset := Vector3(
-		sin(_cam_yaw) * cos(_cam_pitch),
+		sin(yaw) * cos(_cam_pitch),
 		sin(_cam_pitch),
-		-cos(_cam_yaw) * cos(_cam_pitch),
+		-cos(yaw) * cos(_cam_pitch),
 	) * _cam_dist
 	if _cam_snap:
 		_cam_target_smooth = target
@@ -966,8 +955,10 @@ func _update_camera(delta: float) -> void:
 		var wt := 1.0 - exp(-delta * 5.0)
 		_cam_target_smooth = _cam_target_smooth.lerp(target, wt)
 		var desired := _cam_target_smooth + offset
-		var wc := 1.0 - exp(-delta * 4.5)
+		var wc := 1.0 - exp(-delta * 9.0)
 		_camera.global_position = _camera.global_position.lerp(desired, wc)
+	if _cam_mode == 1:
+		_camera.position.y = maxf(_camera.position.y, 1.5)
 	if _camera.global_position.distance_squared_to(_cam_target_smooth) > 0.01:
 		_camera.look_at(_cam_target_smooth, Vector3.UP)
 
@@ -977,8 +968,26 @@ func _update_camera(delta: float) -> void:
 # ---------------------------------------------------------------------------
 
 
+func _check_surface_normals() -> bool:
+	var spec := WaveSpectrum3D.new()
+	spec.build(params)
+	# In deep water there is just one branch. Compare the parametric
+	# normal with the slope measured directly in world coordinates.
+	var steepest := 0.0
+	for i in 12:
+		var z := -260.0 + i * 3.0
+		var n := spec.normal_at(0.0, z, 1.0)
+		var slope := spec.height_at(0.0, z + 0.5, 1.0) - spec.height_at(0.0, z - 0.5, 1.0)
+		if not n.is_finite() or absf(slope * n.y + n.z) > 0.035:
+			return false
+		steepest = maxf(steepest, absf(n.z))
+	return steepest > 0.03
+
+
 func _run_self_test() -> int:
-	var ok := true
+	var ok := _check_surface_normals()
+	if not ok:
+		print("WAVE3D_SELF_TEST wave normals disagree with measured slopes")
 	for preset_name in OceanParams.preset_names():
 		var p := OceanParams.new()
 		p.apply_preset(String(preset_name))
@@ -1014,15 +1023,15 @@ func _run_self_test() -> int:
 				var gz := shore0 - spec.break_u - 30.0
 				var gz_end := shore0 + 20.0
 				while gz <= gz_end:
-					var hh := spec.height_at(gx, gz, tt)
+					var sample := spec.sample_at(gx, gz, tt, -INF)
+					var hh: float = sample.height + sample.overhead
 					var bed := TerrainProfile.seabed_elevation_at(gx, gz, p)
 					if hh < bed - 0.03:
 						below_bed += 1
 					if hh - bed > 0.4:
 						runup = maxf(runup, gz - shore0)
-					var cc := spec.curl_at(gx, gz, tt)
-					pitch_max = maxf(pitch_max, cc.x)
-					if cc.z > 0.25:
+					pitch_max = maxf(pitch_max, sample.pitch_on)
+					if sample.covered > 0.25:
 						covered_pts += 1
 					var e := 0.6
 					var pa := spec.surface_point_raw(gx - e, gz, tt)
@@ -1049,11 +1058,23 @@ func _run_self_test() -> int:
 			print("WAVE3D_SELF_TEST Heavy Barrel produced no covered (tube) points")
 		var s := Surfer3D.new()
 		s.setup(p, spec, Vector3(0, 0, -90))
+		s.return_to_lineup(0.0)
 		var start := s.pos
+		var carved := false
+		var launched := false
 		for i in 60 * 25:
-			var inp := Vector2(sin(float(i) * 0.01), cos(float(i) * 0.008))
-			s.update_physics(1.0 / 60.0, inp, float(i) / 60.0)
-			if is_nan(s.pos.x) or is_nan(s.pos.z) or is_inf(s.vel.x):
+			var inp := Vector2.DOWN # positive y = paddle in / trim
+			if i >= 60 * 8:
+				inp = Vector2(sin(float(i) * 0.01), cos(float(i) * 0.008))
+			elif s.riding and s.ride_time >= 0.9 and s.ride_time < 1.35:
+				inp.x = 1.0
+			elif s.can_hop and carved and not launched:
+				s.request_hop()
+				launched = s.airborne
+			s.update_physics(1.0 / 60.0, inp, float(i + 1) / 60.0)
+			if s.riding and spec.main_dir.angle_to(s.vel) > 0.45:
+				carved = true
+			if not s.pos.is_finite() or not s.vel.is_finite() or not s.basis.is_finite():
 				ok = false
 				print("WAVE3D_SELF_TEST preset '", preset_name, "' surfer non-finite")
 				break
@@ -1061,8 +1082,27 @@ func _run_self_test() -> int:
 		print("WAVE3D preset '", preset_name, "' Hs=", p.wave_height_m,
 			" L=", snappedi(spec.peak_length, 1), " break_u=", snappedi(spec.break_u, 1),
 			" break_depth=", snappedf(spec.break_depth, 0.1),
-			" surfer_moved=", snappedi(moved, 1))
-		if moved < 3.0:
+			" surfer_moved=", snappedi(moved, 1), " best_m=", roundi(s.best_distance))
+		if moved < 3.0 or s.best_distance < 8.0 or not carved:
 			ok = false
+			print("WAVE3D_SELF_TEST failed takeoff or carve on ", preset_name)
+		if preset_name == "Fun Beach Break" and not launched:
+			ok = false
+			print("WAVE3D_SELF_TEST failed lip launch")
+		var best := s.best_distance
+		s.return_to_lineup(25.0)
+		var reset_pos := s.pos
+		p.paused = true
+		s.update_physics(0.1, Vector2.DOWN, 25.0)
+		p.paused = false
+		if s.riding or s.airborne or s.wiped_out or s.pos != reset_pos or s.vel != Vector2.ZERO or s.best_distance != best:
+			ok = false
+			print("WAVE3D_SELF_TEST lineup or pause failed")
+		for i in 60:
+			s.update_physics(1.0 / 60.0, Vector2.ZERO, 25.0 + (i + 1) / 60.0)
+		if s.riding:
+			ok = false
+			print("WAVE3D_SELF_TEST caught a wave without paddling")
+		s.free()
 	print("WAVE3D_SELF_TEST ", "PASS" if ok else "FAIL")
 	return 0 if ok else 1

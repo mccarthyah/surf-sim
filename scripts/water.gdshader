@@ -36,6 +36,11 @@ uniform float u_wind_chop = 0.3;
 uniform vec3 u_pitch = vec3(1.6, 0.011, 0.9); // x=Q gain, y=lip drop, z=crest throw
 uniform vec2 u_main_dir = vec2(0.0, 1.0);
 
+// World-space tail track, newest first. W is the spray strength.
+uniform vec4 u_track[10];
+uniform vec3 u_board;
+uniform vec2 u_heading;
+
 // Appearance
 uniform vec3 u_sun_dir = vec3(0.0, 0.8, -0.4);
 uniform vec3 u_sun_color = vec3(1.0, 0.95, 0.8);
@@ -172,9 +177,7 @@ float fbm(vec2 p) {
 }
 
 
-// Parametric surface point for grid coords p. Scalars (wpos/total/etc.) are
-// evaluated once at the centre point and reused for the offset samples —
-// mirrors WaveSpectrum3D._surface_point exactly.
+// Displace one grid point using the same spectrum as WaveSpectrum3D.
 vec3 surf_point(vec2 p, vec2 wpos, float total, float hs_loc, float depth, float pitch_on, float sat) {
 	float h_sum = 0.0;
 	vec2 horiz_base = vec2(0.0);
@@ -212,11 +215,11 @@ vec3 surf_point(vec2 p, vec2 wpos, float total, float hs_loc, float depth, float
 }
 
 
-void vertex() {
-	vec2 xz = VERTEX.xz;
+// Depth, phase warp and pitch all vary across the normal stencil.
+vec3 sample_surface(vec2 xz, out float depth, out float hs_loc, out float bidx, out float pitch_on) {
 	float shore = shore_z_at(xz.x);
 	float u = shore - xz.y;
-	float depth = physics_depth_at(xz);
+	depth = physics_depth_at(xz);
 	float shoal = shoal_factor(depth);
 
 	float warp_u = u > 0.0 ? warp_offshore(u, xz.x) : 0.0;
@@ -226,21 +229,32 @@ void vertex() {
 	float genv1 = 0.5 + 0.5 * cos(gphase);
 	float genv = clamp(1.0 + u_group_strength * (genv1 * genv1 - 0.38), 0.5, 1.7);
 
-	float hs_loc = max(u_hs * shoal * genv, 0.01);
+	hs_loc = max(u_hs * shoal * genv, 0.01);
 	float limit_ratio = u_gamma * max(depth, 0.3) / hs_loc;
 	float sat = 1.0 - smoothstep(0.65, 1.25, limit_ratio);
 	float limit_scale = mix(1.0, clamp(limit_ratio, 0.35, 1.0), sat * 0.85);
 	float total = shoal * limit_scale * genv;
 
-	float bidx = depth > 0.05 ? hs_loc / (u_gamma * max(depth, 0.35)) : 0.0;
-	float pitch_on = smoothstep(0.5, 0.88, bidx) * (1.0 - 0.85 * smoothstep(1.15, 1.6, bidx)) * smoothstep(1.2, 2.6, depth);
+	bidx = depth > 0.05 ? hs_loc / (u_gamma * max(depth, 0.35)) : 0.0;
+	pitch_on = smoothstep(0.5, 0.88, bidx) * (1.0 - 0.85 * smoothstep(1.15, 1.6, bidx)) * smoothstep(1.2, 2.6, depth);
 
-	vec3 P = surf_point(xz, wpos, total, hs_loc, depth, pitch_on, sat);
+	return surf_point(xz, wpos, total, hs_loc, depth, pitch_on, sat);
+}
+
+vec3 point_at(vec2 xz) {
+	float depth, hs_loc, bidx, pitch_on;
+	return sample_surface(xz, depth, hs_loc, bidx, pitch_on);
+}
+
+void vertex() {
+	vec2 xz = VERTEX.xz;
+	float depth, hs_loc, bidx, pitch_on;
+	vec3 P = sample_surface(xz, depth, hs_loc, bidx, pitch_on);
 	float e = 0.5;
-	vec3 Px1 = surf_point(xz + vec2(e, 0.0), wpos, total, hs_loc, depth, pitch_on, sat);
-	vec3 Px0 = surf_point(xz - vec2(e, 0.0), wpos, total, hs_loc, depth, pitch_on, sat);
-	vec3 Pz1 = surf_point(xz + vec2(0.0, e), wpos, total, hs_loc, depth, pitch_on, sat);
-	vec3 Pz0 = surf_point(xz - vec2(0.0, e), wpos, total, hs_loc, depth, pitch_on, sat);
+	vec3 Px1 = point_at(xz + vec2(e, 0.0));
+	vec3 Px0 = point_at(xz - vec2(e, 0.0));
+	vec3 Pz1 = point_at(xz + vec2(0.0, e));
+	vec3 Pz0 = point_at(xz - vec2(0.0, e));
 	vec3 ddxv = (Px1 - Px0) / (2.0 * e);
 	vec3 ddzv = (Pz1 - Pz0) / (2.0 * e);
 	vec3 cr = cross(ddzv, ddxv);
@@ -258,6 +272,33 @@ void vertex() {
 	v_jac = clamp(1.0 - cr.y, -1.0, 1.0);
 	v_pitch = pitch_on;
 	v_thick = P.y - seabed_elev_at(P.xz);
+}
+
+// Paint on the displaced sheet so foam bends with the moving wave.
+// Use short segments so the trail follows the actual path through a turn.
+float wake_foam(vec3 wp) {
+	float strength = 0.0;
+	float age = 0.0;
+	float nearest = 100.0;
+	for (int i = 0; i < 9; i++) {
+		vec4 a = u_track[i];
+		vec4 b = u_track[i + 1];
+		vec2 d = b.xz - a.xz;
+		float f = clamp(dot(wp.xz - a.xz, d) / max(dot(d, d), 0.0001), 0.0, 1.0);
+		vec4 p = mix(a, b, f);
+		float dist = distance(wp.xz, p.xz);
+		if (dist < nearest) {
+			nearest = dist;
+			age = (float(i) + f) / 9.0;
+			strength = p.w * (1.0 - smoothstep(0.5, 1.6, abs(wp.y - p.y)));
+		}
+	}
+	float grain = fbm(wp.xz * 6.0 + vec2(0.0, -u_time * 1.7));
+	float width = 0.18 + age * 0.95;
+	float edge = abs(nearest + (grain - 0.5) * 0.34 - width);
+	float rails = 1.0 - smoothstep(0.02, 0.19 + age * 0.27, edge);
+	float bubbles = (1.0 - smoothstep(0.0, width, nearest)) * 0.55;
+	return max(rails, bubbles) * strength * (1.0 - age) * smoothstep(0.18, 0.68, grain);
 }
 
 void fragment() {
@@ -312,6 +353,14 @@ void fragment() {
 	float edge_foam = (1.0 - smoothstep(0.02, 0.3, v_thick)) * smoothstep(0.0, 0.05, v_thick) * (0.45 + 0.55 * foam_noise2) * smoothstep(0.17, 0.38, v_thick);
 	float foam = clamp(crest_foam + break_foam + whitewash * 0.75 + shore_foam * 0.7 + lip_foam + under_foam * 0.5 + edge_foam * 0.85, 0.0, 1.0);
 	foam = smoothstep(0.34, 0.66, foam + (foam_noise - 0.5) * 0.38);
+	vec2 delta = wp.xz - u_board.xz;
+	if (dot(delta, delta) < 256.0) {
+		vec2 local = vec2(dot(delta, u_heading), dot(delta, vec2(-u_heading.y, u_heading.x)));
+		float shadow = length(local / vec2(1.65, 0.58));
+		float contact = 1.0 - smoothstep(0.12, 0.85, abs(wp.y - u_board.y));
+		col *= 1.0 - 0.5 * (1.0 - smoothstep(0.2, 1.0, shadow)) * contact;
+		foam = max(foam, wake_foam(wp));
+	}
 	vec3 foam_col = mix(vec3(0.92, 0.98, 1.0), u_sun_color, 0.12) * (0.75 + 0.25 * diff);
 	col = mix(col, foam_col, foam);
 

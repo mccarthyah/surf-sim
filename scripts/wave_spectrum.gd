@@ -510,6 +510,7 @@ func sample_at(x: float, z: float, t: float, ref_y: float = INF) -> Dictionary:
 	var out := {
 		"height": 0.0, "normal": Vector3.UP, "pitch_on": float(sc["pitch_on"]),
 		"overhead": 0.0, "covered": 0.0, "depth": float(sc["depth"]),
+		"break_index": float(sc["b"]), "hs_local": float(sc["hs_loc"]),
 	}
 	if count == 0:
 		return out
@@ -524,10 +525,12 @@ func sample_at(x: float, z: float, t: float, ref_y: float = INF) -> Dictionary:
 	var sc2 := _scalars_at(param.x, param.y, t)
 	out["pitch_on"] = float(sc2["pitch_on"])
 	var e := 0.5
-	var px1 := _surface_point(param.x + e, param.y, t, sc2)
-	var px0 := _surface_point(param.x - e, param.y, t, sc2)
-	var pz1 := _surface_point(param.x, param.y + e, t, sc2)
-	var pz0 := _surface_point(param.x, param.y - e, t, sc2)
+	# Each neighbour needs its own warped position. Reusing sc2 freezes
+	# every wave phase across the stencil and gives an always-flat normal.
+	var px1 := surface_point_raw(param.x + e, param.y, t)
+	var px0 := surface_point_raw(param.x - e, param.y, t)
+	var pz1 := surface_point_raw(param.x, param.y + e, t)
+	var pz0 := surface_point_raw(param.x, param.y - e, t)
 	var ddx := (px1 - px0) / (2.0 * e)
 	var ddz := (pz1 - pz0) / (2.0 * e)
 	var cr := ddz.cross(ddx)
