@@ -13,6 +13,12 @@ const CREAM := Color(1.0, 0.98, 0.93, 0.96)
 var params: OceanParams
 var _root: PanelContainer
 var _fab: Button
+var _summary: VBoxContainer
+var _settings: VBoxContainer
+var _hud: PanelContainer
+var _shortcuts: Label
+var _help: Label
+var _touch: Control
 var _status_label: Label
 var _ride_state: Label
 var _speed: Label
@@ -111,15 +117,18 @@ func setup(p: OceanParams) -> void:
 	_status_label = _make_label("", 13, INK)
 	_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	_status_label.custom_minimum_size = Vector2(0, 56)
-	outer.add_child(_status_label)
-	outer.add_child(HSeparator.new())
+	_summary = VBoxContainer.new()
+	_summary.add_theme_constant_override("separation", 8)
+	outer.add_child(_summary)
+	_summary.add_child(_status_label)
+	_summary.add_child(HSeparator.new())
 
-	outer.add_child(_make_label("PRESETS", 13, TEAL_DARK))
+	_summary.add_child(_make_label("PRESETS", 13, TEAL_DARK))
 	var grid := GridContainer.new()
 	grid.columns = 2
 	grid.add_theme_constant_override("h_separation", 6)
 	grid.add_theme_constant_override("v_separation", 6)
-	outer.add_child(grid)
+	_summary.add_child(grid)
 	for preset_name in OceanParams.preset_names():
 		var btn := _make_button(preset_name)
 		var pname: String = preset_name
@@ -128,7 +137,7 @@ func setup(p: OceanParams) -> void:
 			ocean_changed.emit()
 			refresh_from_params())
 		grid.add_child(btn)
-	outer.add_child(HSeparator.new())
+	_summary.add_child(HSeparator.new())
 
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
@@ -139,6 +148,7 @@ func setup(p: OceanParams) -> void:
 	body.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	body.add_theme_constant_override("separation", 10)
 	scroll.add_child(body)
+	_settings = body
 
 	_section(body, "WAVE SPECTRUM")
 	_add_slider(body, "wave_height_m", "Wave height Hs", 0.3, 5.0, 0.05)
@@ -215,9 +225,9 @@ func setup(p: OceanParams) -> void:
 		ocean_changed.emit())
 	foot_row.add_child(random_btn)
 
-	var help := _make_label("WASD / arrows · Space air · L lineup · C view · drag to orbit · wheel zoom · H panel · G guide · P pause", 11, Color(0.4, 0.52, 0.56))
-	help.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	outer.add_child(help)
+	_help = _make_label("WASD / arrows · Space air · L lineup · C view · drag to orbit · wheel zoom · H panel · G guide · P pause", 11, Color(0.4, 0.52, 0.56))
+	_help.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	outer.add_child(_help)
 
 	_fab = _make_button("Wave Lab   [H]")
 	_fab.anchor_left = 1.0
@@ -237,17 +247,17 @@ func setup(p: OceanParams) -> void:
 
 
 func _build_ride_hud() -> void:
-	var hud := PanelContainer.new()
-	hud.position = Vector2(16, 12)
-	hud.custom_minimum_size.x = 356
+	_hud = PanelContainer.new()
+	_hud.position = Vector2(16, 12)
+	_hud.custom_minimum_size.x = 356
 	var style := _box_style(Color(0.015, 0.12, 0.17, 0.9), Color(0.48, 0.94, 0.85))
 	style.set_border_width_all(0)
 	style.border_width_left = 4
 	style.set_corner_radius_all(9)
-	hud.add_theme_stylebox_override("panel", style)
-	add_child(hud)
+	_hud.add_theme_stylebox_override("panel", style)
+	add_child(_hud)
 	var stack := VBoxContainer.new()
-	hud.add_child(stack)
+	_hud.add_child(stack)
 	var row := HBoxContainer.new()
 	stack.add_child(row)
 	_ride_state = _make_label("", 21, Color.WHITE)
@@ -259,7 +269,40 @@ func _build_ride_hud() -> void:
 	stack.add_child(_stats)
 	_hint = _make_label("", 15, Color(1.0, 0.86, 0.56))
 	stack.add_child(_hint)
-	stack.add_child(_make_label("L  lineup     C  camera     H  wave lab     P  pause", 12, Color(0.61, 0.8, 0.85)))
+	_shortcuts = _make_label("L  lineup     C  camera     H  wave lab     P  pause", 12, Color(0.61, 0.8, 0.85))
+	stack.add_child(_shortcuts)
+
+
+func enable_touch(controls: Control) -> void:
+	_touch = controls
+	_help.hide()
+	_shortcuts.hide()
+	_ride_state.add_theme_font_size_override("font_size", 29)
+	_speed.add_theme_font_size_override("font_size", 26)
+	_stats.add_theme_font_size_override("font_size", 21)
+	_hint.add_theme_font_size_override("font_size", 23)
+	# Scroll the presets along with the sliders on short screens.
+	_summary.reparent(_settings)
+	_settings.move_child(_summary, 0)
+	_root.scale = Vector2(1.7, 1.7)
+	_root.offset_left = -12.0 - 312.0 * _root.scale.x
+	_root.offset_right = _root.offset_left + 312.0
+	for b in _root.find_children("*", "Button", true, false):
+		b.custom_minimum_size.y = 44
+	for slider in _sliders.values():
+		slider.custom_minimum_size.y = 36
+	get_viewport().size_changed.connect(_fit_touch_ui)
+	_fit_touch_ui()
+	set_panel_visible(is_panel_visible())
+
+
+func _fit_touch_ui() -> void:
+	var screen := get_viewport().get_visible_rect().size
+	_root.offset_bottom = (screen.y - 24) / _root.scale.y - screen.y + 12
+	var wide := screen.x >= 1120.0
+	_hud.position = Vector2(26 if wide else (screen.x - 536) * 0.5, 20)
+	_hud.custom_minimum_size.x = 486 if wide else 536
+	_hud.reset_size()
 
 
 func update_ride_hud(rider: Surfer3D) -> void:
@@ -267,7 +310,22 @@ func update_ride_hud(rider: Surfer3D) -> void:
 	_speed.text = "%.0f km/h" % rider.speed_kmh()
 	_stats.text = "Wave %d    /    %.1f s    /    %.0f m    /    Best %.0f m" % [
 		rider.wave_count, rider.ride_time, rider.ride_distance, rider.best_distance]
-	if params.paused:
+	if _touch:
+		if params.paused:
+			_hint.text = "Tap Play to resume"
+		elif rider.grounded or rider.wiped_out:
+			_hint.text = "Tap Lineup for another wave"
+		elif rider.airborne:
+			_hint.text = "Land on the face"
+		elif rider.can_hop:
+			_hint.text = "Tap Air to launch off the lip"
+		elif rider.riding:
+			_hint.text = "Hold Trim and steer to carve"
+		elif rider.can_catch:
+			_hint.text = "Paddle now to catch the wave!"
+		else:
+			_hint.text = "Hold Paddle to catch a wave"
+	elif params.paused:
 		_hint.text = "Press P to resume"
 	elif rider.wiped_out:
 		_hint.text = "Recovering…   L for a fresh wave"
@@ -352,7 +410,10 @@ func set_panel_visible(v: bool) -> void:
 	if _root != null:
 		_root.visible = v
 	if _fab != null:
-		_fab.visible = not v
+		_fab.visible = not v and not _touch
+	if _touch:
+		_touch.visible = not v
+		_hud.visible = not v
 
 
 func is_panel_visible() -> bool:

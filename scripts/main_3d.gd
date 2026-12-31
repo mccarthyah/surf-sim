@@ -13,6 +13,7 @@ extends Node3D
 ## Controls: Wave Lab 3D panel + WASD/arrows, right-mouse orbit, wheel
 ## zoom, C follow/overview camera, Space hop, H/G/P shortcuts.
 
+const TouchControls := preload("res://scripts/touch_controls.gd")
 const UI_PANEL_SCRIPT := "res://scripts/ui_panel_3d.gd"
 const WATER_SHADER := "res://scripts/water.gdshader"
 
@@ -32,6 +33,7 @@ var _terrain_material: StandardMaterial3D
 var _decor_root: Node3D
 var _guide_instance: MeshInstance3D
 var _guide_material: StandardMaterial3D
+var _touch: TouchControls
 var panel: CanvasLayer
 var surfer: Surfer3D
 
@@ -103,6 +105,8 @@ func _ready() -> void:
 	panel.connect("camera_mode_requested", _set_camera_mode)
 	panel.call("setup", params)
 	panel.call("set_panel_visible", false)
+	if DisplayServer.is_touchscreen_available() or args.has("--touch-controls"):
+		_enable_touch()
 	panel.call("update_ride_hud", surfer)
 	_set_camera_mode(1)
 	_update_camera(0.0)
@@ -720,6 +724,8 @@ func _process(delta: float) -> void:
 		_ocean_mat.set_shader_parameter("u_group_strength", spectrum.group_strength())
 		_ocean_mat.set_shader_parameter("u_stokes_base", spectrum.stokes_base())
 
+	if _touch:
+		_touch.update_state(surfer, params.paused)
 	surfer.update_physics(sdt, _read_move_input(), sim_time)
 	_update_wake()
 
@@ -799,7 +805,10 @@ func _read_move_input() -> Vector2:
 		strafe += 1.0
 	if Input.is_physical_key_pressed(KEY_A) or Input.is_physical_key_pressed(KEY_LEFT):
 		strafe -= 1.0
-	return Vector2(strafe, along)
+	var movement := Vector2(strafe, along)
+	if _touch:
+		movement += _touch.movement()
+	return movement.clamp(Vector2(-1, -1), Vector2.ONE)
 
 
 func _status_text() -> String:
@@ -879,9 +888,51 @@ func _poll_camera_keys(delta: float) -> void:
 func _queue_lineup() -> void:
 	# Wait until the new spectrum and break location are available.
 	_lineup_pending = true
+	if _touch:
+		_touch.release_all()
+
+
+func _enable_touch() -> void:
+	# Keep the shorter dimension constant as the browser rotates.
+	get_window().content_scale_size = Vector2i(720, 720)
+	get_window().content_scale_aspect = Window.CONTENT_SCALE_ASPECT_EXPAND
+	_orbit_dragging = false
+	_orbit_btns = 0
+	_touch = TouchControls.new()
+	panel.add_child(_touch)
+	_touch.launch.connect(surfer.request_hop)
+	_touch.lineup.connect(_queue_lineup)
+	_touch.camera.connect(_cycle_camera)
+	_touch.pause.connect(_toggle_pause)
+	_touch.lab.connect(func() -> void: panel.call("set_panel_visible", true))
+	_touch.orbit.connect(_orbit)
+	panel.call("enable_touch", _touch)
+	panel.call("update_ride_hud", surfer)
+	_touch.update_state(surfer, params.paused)
+
+
+func _input(event: InputEvent) -> void:
+	# Some browsers only reveal touch capability on first contact.
+	if not _touch and event is InputEventScreenTouch and event.pressed and panel != null:
+		_enable_touch()
+		get_viewport().set_input_as_handled()
+
+
+func _toggle_pause() -> void:
+	params.paused = not params.paused
+	panel.call("refresh_from_params")
+	if _touch:
+		_touch.update_state(surfer, params.paused)
+
+
+func _orbit(delta: Vector2) -> void:
+	_cam_yaw -= delta.x * 0.005
+	_cam_pitch = clampf(_cam_pitch - delta.y * 0.004, 0.08, 1.35)
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	if _touch and event is InputEventMouse and event.device == InputEvent.DEVICE_ID_EMULATION:
+		return
 	if event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
 		if mb.button_index == MOUSE_BUTTON_LEFT or mb.button_index == MOUSE_BUTTON_RIGHT:
@@ -896,8 +947,7 @@ func _unhandled_input(event: InputEvent) -> void:
 			_cam_dist = clampf(_cam_dist * 1.1, 6.0, 420.0)
 	elif event is InputEventMouseMotion and _orbit_dragging:
 		var mm := event as InputEventMouseMotion
-		_cam_yaw -= mm.relative.x * 0.005
-		_cam_pitch = clampf(_cam_pitch - mm.relative.y * 0.004, 0.08, 1.35)
+		_orbit(mm.relative)
 	elif event is InputEventKey:
 		var k := event as InputEventKey
 		if k.pressed and not k.echo:
@@ -914,9 +964,7 @@ func _unhandled_input(event: InputEvent) -> void:
 						panel.call("refresh_from_params")
 					_update_guides()
 				KEY_P:
-					params.paused = not params.paused
-					if panel != null:
-						panel.call("refresh_from_params")
+					_toggle_pause()
 				KEY_R:
 					params.wave_seed = randi_range(1, 100000)
 					_queue_lineup()

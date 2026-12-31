@@ -58,6 +58,7 @@ jobs:
           "$GODOT" --version
           "$GODOT" --headless --path . --import
           "$GODOT" --headless --path . -- --wave-self-test
+          "$GODOT" --headless --path . --script tests/touch.gd -- --touch-controls
 
       - name: Export Web build
         shell: bash

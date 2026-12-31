@@ -5,6 +5,20 @@ sandbar, tune the break in Wave Lab, or see how far you can carry a turn.
 
 **Play it:** https://mccarthyah.github.io/surf-sim/
 
+## Play on a phone or tablet
+
+Turn the phone sideways for a wider view, or play upright. Touch controls
+appear automatically. Hold **Paddle** with your right thumb and use the
+left and right arrows with your other thumb to steer. After takeoff, the
+same button becomes **Trim**. Slide between the arrows to change direction
+or lift your thumb to hold your line.
+
+- **Out** paddles away from shore. It becomes **Brake** while riding.
+- Tap **Air** when it turns gold, or slide from **Trim** onto it.
+- Drag open water to orbit the camera. Tap **Camera** to change views.
+- Tap **Lineup** for a fresh wave, **Pause** to stop, or **Wave Lab** to
+  adjust the ocean. Tap **Hide** in the lab to return to your controls.
+
 ## Catch your first wave
 
 Hold **W** from the lineup. When a rising face picks up the board, the
@@ -136,6 +150,10 @@ The `--wave-self-test` flag checks surface normals against nearby heights,
 then runs each preset through shoreline, curl, takeoff, carve, pause and
 lineup checks. It also checks a lip launch on Fun Beach Break and tube
 clearance on Heavy Barrel. CI requires `WAVE3D_SELF_TEST PASS` before deploying.
+
+To preview the mobile layout on desktop, start Godot with
+`--path . -- --touch-controls`. Run the touch regression test with
+`--headless --path . --script tests/touch.gd -- --touch-controls`.
 
 ## Deployment
 
