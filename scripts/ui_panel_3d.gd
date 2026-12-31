@@ -1,33 +1,33 @@
 extends CanvasLayer
-## "Wave Lab" control panel: presets, grouped sliders, read-out, footer.
-## Built entirely in code so the scene file stays a one-node stub.
-## Writes into a shared WaveParams (owned by main); WaveSim reads it live.
+## "Wave Lab 3D" control panel: spectrum / breaking / bathymetry sliders,
+## presets, camera mode, live read-out. Built in code (scene stays a stub).
 
 signal seed_changed
+signal camera_toggle_requested
 
 const INK := Color(0.09, 0.23, 0.29)
 const TEAL := Color(0.05, 0.48, 0.62)
 const TEAL_DARK := Color(0.03, 0.36, 0.48)
-const CORAL := Color(0.98, 0.45, 0.32)
 const CREAM := Color(1.0, 0.98, 0.93, 0.96)
 
-var params: WaveParams
+var params: OceanParams
 var _root: PanelContainer
 var _fab: Button
 var _status_label: Label
 var _pause_button: Button
 var _guides_check: CheckBox
 var _shape_option: OptionButton
-var _sliders: Dictionary = {} ## key -> HSlider
-var _value_labels: Dictionary = {} ## key -> Label
+var _camera_button: Button
+var _sliders: Dictionary = {}
+var _value_labels: Dictionary = {}
 
 
-func _box_style(bg: Color, border: Color, radius: int = 16, border_w: int = 2) -> StyleBoxFlat:
+func _box_style(bg: Color, border: Color) -> StyleBoxFlat:
 	var s := StyleBoxFlat.new()
 	s.bg_color = bg
 	s.border_color = border
-	s.set_border_width_all(border_w)
-	s.set_corner_radius_all(radius)
+	s.set_border_width_all(2)
+	s.set_corner_radius_all(16)
 	s.content_margin_left = 14.0
 	s.content_margin_right = 14.0
 	s.content_margin_top = 12.0
@@ -72,7 +72,7 @@ func _make_label(text: String, size: int = 14, color: Color = INK) -> Label:
 	return l
 
 
-func setup(p: WaveParams) -> void:
+func setup(p: OceanParams) -> void:
 	params = p
 
 	_root = PanelContainer.new()
@@ -91,7 +91,6 @@ func setup(p: WaveParams) -> void:
 	outer.add_theme_constant_override("separation", 8)
 	_root.add_child(outer)
 
-	# Header -------------------------------------------------------------
 	var header := HBoxContainer.new()
 	header.add_theme_constant_override("separation", 8)
 	outer.add_child(header)
@@ -99,37 +98,33 @@ func setup(p: WaveParams) -> void:
 	title_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	title_box.add_theme_constant_override("separation", 0)
 	header.add_child(title_box)
-	title_box.add_child(_make_label("WAVE LAB", 22, TEAL_DARK))
-	title_box.add_child(_make_label("Beach + wave generator", 12, Color(0.35, 0.5, 0.55)))
+	title_box.add_child(_make_label("WAVE LAB 3D", 22, TEAL_DARK))
+	title_box.add_child(_make_label("Ocean + beach physics", 12, Color(0.35, 0.5, 0.55)))
 	var hide_btn := _make_button("Hide")
 	hide_btn.pressed.connect(func() -> void: set_panel_visible(false))
 	header.add_child(hide_btn)
 
 	_status_label = _make_label("", 13, INK)
 	_status_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	_status_label.custom_minimum_size = Vector2(0, 40)
+	_status_label.custom_minimum_size = Vector2(0, 56)
 	outer.add_child(_status_label)
-
 	outer.add_child(HSeparator.new())
 
-	# Presets --------------------------------------------------------------
 	outer.add_child(_make_label("PRESETS", 13, TEAL_DARK))
 	var grid := GridContainer.new()
 	grid.columns = 2
 	grid.add_theme_constant_override("h_separation", 6)
 	grid.add_theme_constant_override("v_separation", 6)
 	outer.add_child(grid)
-	for preset_name in WaveParams.preset_names():
+	for preset_name in OceanParams.preset_names():
 		var btn := _make_button(preset_name)
 		var pname: String = preset_name
 		btn.pressed.connect(func() -> void:
 			params.apply_preset(pname)
 			refresh_from_params())
 		grid.add_child(btn)
-
 	outer.add_child(HSeparator.new())
 
-	# Scrollable sliders ----------------------------------------------------
 	var scroll := ScrollContainer.new()
 	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -140,17 +135,15 @@ func setup(p: WaveParams) -> void:
 	body.add_theme_constant_override("separation", 10)
 	scroll.add_child(body)
 
-	_section(body, "WAVE")
-	_add_slider(body, "wave_height_m", "Wave height", 0.4, 3.4, 0.05)
-	_add_slider(body, "wave_length_m", "Wave length", 60.0, 180.0, 1.0)
-	_add_slider(body, "swell_period_s", "Swell period (speed)", 4.0, 14.0, 0.1)
-	_add_slider(body, "steepness", "Face steepness", 0.55, 1.35, 0.01)
-	_add_slider(body, "set_punch", "Set-wave punch (every 3rd)", 1.0, 1.8, 0.05)
+	_section(body, "WAVE SPECTRUM")
+	_add_slider(body, "wave_height_m", "Wave height Hs", 0.3, 5.0, 0.05)
+	_add_slider(body, "swell_period_s", "Swell period Tp", 4.0, 16.0, 0.1)
+	_add_slider(body, "wave_direction_deg", "Wave direction", -45.0, 45.0, 1.0)
+	_add_slider(body, "steepness", "Steepness / crest sharpness", 0.6, 1.5, 0.01)
+	_add_slider(body, "set_punch", "Set-wave punch (groups)", 1.0, 1.9, 0.05)
+	_add_slider(body, "wind", "Wind", -1.0, 1.0, 0.01)
 
-	_section(body, "BREAKING")
-	_add_slider(body, "break_position", "Break position", 0.05, 0.95, 0.01)
-	_add_slider(body, "break_intensity", "Break intensity", 0.0, 1.0, 0.01)
-	_add_slider(body, "water_depth_m", "Water depth at break", 1.0, 6.0, 0.1)
+	_section(body, "BREAKING & BATHYMETRY")
 	var shape_row := HBoxContainer.new()
 	shape_row.add_theme_constant_override("separation", 8)
 	body.add_child(shape_row)
@@ -160,26 +153,26 @@ func setup(p: WaveParams) -> void:
 	_shape_option = OptionButton.new()
 	_shape_option.focus_mode = Control.FOCUS_NONE
 	_shape_option.add_theme_font_size_override("font_size", 13)
-	_shape_option.add_item("Spilling", WaveParams.BREAK_SPILLING)
-	_shape_option.add_item("Plunging", WaveParams.BREAK_PLUNGING)
-	_shape_option.add_item("Heavy closeout", WaveParams.BREAK_HEAVY)
-	_shape_option.item_selected.connect(func(idx: int) -> void:
-		params.break_shape = idx
-		refresh_readouts_only())
+	_shape_option.add_item("Spilling", OceanParams.BREAK_SPILLING)
+	_shape_option.add_item("Plunging", OceanParams.BREAK_PLUNGING)
+	_shape_option.add_item("Heavy closeout", OceanParams.BREAK_HEAVY)
+	_shape_option.item_selected.connect(func(idx: int) -> void: params.break_shape = idx)
 	shape_row.add_child(_shape_option)
+	_add_slider(body, "break_intensity", "Break intensity (foam)", 0.0, 1.0, 0.01)
+	_add_slider(body, "bar_position_m", "Sandbar position offshore", 25.0, 150.0, 1.0)
+	_add_slider(body, "sandbar_height", "Sandbar height", 0.0, 2.5, 0.05)
+	_add_slider(body, "deep_depth_m", "Offshore depth", 6.0, 40.0, 0.5)
 
-	_section(body, "BEACH & WEATHER")
-	_add_slider(body, "wind", "Wind", -1.0, 1.0, 0.01)
-	_add_slider(body, "tide", "Tide", -1.0, 1.0, 0.01)
+	_section(body, "BEACH & LIGHT")
 	_add_slider(body, "beach_slope", "Beach slope", 0.0, 1.0, 0.01)
+	_add_slider(body, "tide", "Tide", -1.0, 1.0, 0.01)
 	_add_slider(body, "sun_time", "Time of day", 0.0, 1.0, 0.01)
 	_add_slider(body, "sim_speed", "Sim speed", 0.25, 2.0, 0.05)
 
 	outer.add_child(HSeparator.new())
 
-	# Footer ---------------------------------------------------------------
 	_guides_check = CheckBox.new()
-	_guides_check.text = "Show sim guides"
+	_guides_check.text = "Show break-line guide"
 	_guides_check.focus_mode = Control.FOCUS_NONE
 	_guides_check.add_theme_font_size_override("font_size", 13)
 	_guides_check.add_theme_color_override("font_color", INK)
@@ -195,24 +188,27 @@ func setup(p: WaveParams) -> void:
 		params.paused = not params.paused
 		refresh_from_params())
 	foot_row.add_child(_pause_button)
-	var random_btn := _make_button("Random beach")
+	_camera_button = _make_button("Follow surfer")
+	_camera_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_camera_button.pressed.connect(func() -> void: camera_toggle_requested.emit())
+	foot_row.add_child(_camera_button)
+	var random_btn := _make_button("Random ocean")
 	random_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	random_btn.pressed.connect(func() -> void:
 		params.wave_seed = int(Time.get_unix_time_from_system()) % 100000 + randi() % 1000
 		seed_changed.emit())
 	foot_row.add_child(random_btn)
 
-	var help := _make_label("Space pause · G guides · H panel · R random beach", 11, Color(0.4, 0.52, 0.56))
+	var help := _make_label("WASD/arrows paddle & steer · Space hop · C camera · drag right-mouse orbit · wheel zoom · H panel · G guide · P pause", 11, Color(0.4, 0.52, 0.56))
 	help.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	outer.add_child(help)
 
-	# Floating re-open button (shown while panel is hidden) ------------------
-	_fab = _make_button("Wave Lab")
+	_fab = _make_button("Wave Lab 3D")
 	_fab.anchor_left = 1.0
 	_fab.anchor_right = 1.0
 	_fab.anchor_top = 0.0
 	_fab.anchor_bottom = 0.0
-	_fab.offset_left = -132.0
+	_fab.offset_left = -144.0
 	_fab.offset_right = -12.0
 	_fab.offset_top = 12.0
 	_fab.offset_bottom = 46.0
@@ -224,15 +220,13 @@ func setup(p: WaveParams) -> void:
 
 
 func _section(parent: VBoxContainer, title: String) -> void:
-	var l := _make_label(title, 14, TEAL_DARK)
-	parent.add_child(l)
+	parent.add_child(_make_label(title, 14, TEAL_DARK))
 
 
 func _add_slider(parent: VBoxContainer, key: String, label_text: String, lo: float, hi: float, step: float) -> void:
 	var block := VBoxContainer.new()
 	block.add_theme_constant_override("separation", 1)
 	parent.add_child(block)
-
 	var row := HBoxContainer.new()
 	block.add_child(row)
 	var lab := _make_label(label_text, 13)
@@ -240,9 +234,8 @@ func _add_slider(parent: VBoxContainer, key: String, label_text: String, lo: flo
 	row.add_child(lab)
 	var val := _make_label("", 13, TEAL_DARK)
 	val.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
-	val.custom_minimum_size = Vector2(82, 0)
+	val.custom_minimum_size = Vector2(88, 0)
 	row.add_child(val)
-
 	var slider := HSlider.new()
 	slider.min_value = lo
 	slider.max_value = hi
@@ -255,7 +248,6 @@ func _add_slider(parent: VBoxContainer, key: String, label_text: String, lo: flo
 		params.set(k, v)
 		_update_value_label(k))
 	block.add_child(slider)
-
 	_sliders[key] = slider
 	_value_labels[key] = val
 	_update_value_label(key)
@@ -264,11 +256,6 @@ func _add_slider(parent: VBoxContainer, key: String, label_text: String, lo: flo
 func _update_value_label(key: String) -> void:
 	if _value_labels.has(key):
 		(_value_labels[key] as Label).text = _format_value(key, float(params.get(key)))
-
-
-func refresh_readouts_only() -> void:
-	for key in _sliders.keys():
-		_update_value_label(key)
 
 
 func refresh_from_params() -> void:
@@ -283,6 +270,11 @@ func refresh_from_params() -> void:
 		_guides_check.set_pressed_no_signal(params.show_guides)
 	if _pause_button != null:
 		_pause_button.text = "Resume" if params.paused else "Pause"
+
+
+func set_camera_mode(follow: bool) -> void:
+	if _camera_button != null:
+		_camera_button.text = "Overview" if follow else "Follow surfer"
 
 
 func set_status(text: String) -> void:
@@ -305,15 +297,19 @@ func _format_value(key: String, v: float) -> String:
 	match key:
 		"wave_height_m":
 			return "%.2f m" % v
-		"wave_length_m":
-			return "%d m" % int(round(v))
 		"swell_period_s":
 			return "%.1f s" % v
+		"wave_direction_deg":
+			return "%+d°" % int(round(v))
 		"steepness", "set_punch", "sim_speed":
 			return "%.2f×" % v
-		"break_position", "break_intensity":
+		"break_intensity":
 			return "%d%%" % int(round(v * 100.0))
-		"water_depth_m":
+		"bar_position_m":
+			return "%d m" % int(round(v))
+		"sandbar_height":
+			return "%.2f m" % v
+		"deep_depth_m":
 			return "%.1f m" % v
 		"wind":
 			if absf(v) < 0.12:

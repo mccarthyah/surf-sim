@@ -1,0 +1,980 @@
+extends Node3D
+## Surf Sim — 3D ocean & beach (milestone 2).
+##
+## Real-time 3D scene driven by physics:
+##   * TerrainProfile  — procedural bathymetry (sandbar, rip channel,
+##     beach face, dunes, headlands) that waves shoal and break over.
+##   * WaveSpectrum3D  — directional wave spectrum from deep-water
+##     dispersion, finite-depth shoaling/phase-warp/depth-limit breaking.
+##   * water.gdshader  — GPU rendering of the same spectrum (Gerstner
+##     crests, breaking foam, whitewash, fresnel + sun glitter).
+##   * Surfer3D        — paddle/ride/hop/wipeout on the CPU surface,
+##     which mirrors the shader wave-for-wave.
+## Controls: Wave Lab 3D panel + WASD/arrows, right-mouse orbit, wheel
+## zoom, C follow/overview camera, Space hop, H/G/P shortcuts.
+
+const UI_PANEL_SCRIPT := "res://scripts/ui_panel_3d.gd"
+const WATER_SHADER := "res://scripts/water.gdshader"
+
+var params: OceanParams
+var spectrum: WaveSpectrum3D
+var sim_time: float = 0.0
+var _raw_time: float = 0.0
+var _self_test_done: bool = false
+
+var _env: Environment
+var _sky_mat: ProceduralSkyMaterial
+var _sun_light: DirectionalLight3D
+var _camera: Camera3D
+var _ocean_mat: ShaderMaterial
+var _terrain_instance: MeshInstance3D
+var _terrain_material: StandardMaterial3D
+var _decor_root: Node3D
+var _guide_instance: MeshInstance3D
+var _guide_material: StandardMaterial3D
+var panel: CanvasLayer
+var surfer: Surfer3D
+
+var _palms: Array = []
+var _clouds: Array = []
+var _buoys: Array = []
+
+var _palette_stops: Array = []
+var _current_pal: Dictionary = {}
+var _sun_dir := Vector3(0, 0.8, 0.4)
+var _sun_color := Color(1, 0.95, 0.8)
+
+var _wave_sig: String = ""
+var _terrain_sig: String = ""
+var _sun_sig: float = -1.0
+var _terrain_rebuild_at: float = -1.0
+var _guide_timer: float = 0.0
+var _status_timer: float = 0.0
+
+var _cam_follow: bool = false
+var _cam_yaw: float = 0.0
+var _cam_pitch: float = 0.42
+var _cam_dist: float = 72.0
+var _cam_target_smooth := Vector3(0, 1, -20)
+var _cam_snap: bool = true
+var _orbit_dragging: bool = false
+var _prev_space: bool = false
+
+
+# ---------------------------------------------------------------------------
+# Setup
+# ---------------------------------------------------------------------------
+
+func _ready() -> void:
+	params = OceanParams.new()
+	_build_palettes()
+
+	var args := OS.get_cmdline_args() + OS.get_cmdline_user_args()
+	if args.has("--wave-self-test"):
+		_self_test_done = true
+		get_tree().quit(_run_self_test())
+		return
+
+	spectrum = WaveSpectrum3D.new()
+	spectrum.build(params)
+
+	_create_environment_and_lights()
+	_create_camera()
+	_build_ocean()
+	_build_terrain()
+	_create_guides()
+	_create_decor()
+	_create_buoys()
+
+	surfer = Surfer3D.new()
+	add_child(surfer)
+	var start_z := TerrainProfile.shore_z_at(-25.0, params) - 105.0
+	surfer.setup(params, spectrum, Vector3(-25, 0, start_z))
+
+	panel = CanvasLayer.new()
+	panel.set_script(load(UI_PANEL_SCRIPT))
+	add_child(panel)
+	panel.connect("seed_changed", _randomize_seed)
+	panel.connect("camera_toggle_requested", _toggle_camera)
+	panel.call("setup", params)
+	_build_title_badge()
+
+	_apply_sun()
+	_apply_water_uniforms()
+	_refresh_signatures()
+	_update_guides()
+
+
+func _build_title_badge() -> void:
+	var layer := CanvasLayer.new()
+	add_child(layer)
+	var badge := PanelContainer.new()
+	badge.offset_left = 12.0
+	badge.offset_top = 12.0
+	badge.offset_right = 360.0
+	badge.offset_bottom = 66.0
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.03, 0.3, 0.4, 0.82)
+	style.border_color = Color(1, 1, 1, 0.35)
+	style.set_border_width_all(1)
+	style.set_corner_radius_all(14)
+	style.content_margin_left = 14.0
+	style.content_margin_right = 14.0
+	style.content_margin_top = 8.0
+	style.content_margin_bottom = 8.0
+	badge.add_theme_stylebox_override("panel", style)
+	layer.add_child(badge)
+	var vb := VBoxContainer.new()
+	vb.add_theme_constant_override("separation", 0)
+	badge.add_child(vb)
+	var title := Label.new()
+	title.text = "SURF SIM 3D"
+	title.add_theme_font_size_override("font_size", 18)
+	title.add_theme_color_override("font_color", Color.WHITE)
+	vb.add_child(title)
+	var sub := Label.new()
+	sub.text = "WASD paddle · Space hop · drag right-mouse to orbit"
+	sub.add_theme_font_size_override("font_size", 11)
+	sub.add_theme_color_override("font_color", Color(0.78, 0.92, 0.97))
+	vb.add_child(sub)
+
+
+func _std_mat(color: Color, rough: float = 0.9, metallic: float = 0.0) -> StandardMaterial3D:
+	var m := StandardMaterial3D.new()
+	m.albedo_color = color
+	m.roughness = rough
+	m.metallic = metallic
+	return m
+
+
+# ---------------------------------------------------------------------------
+# Environment, sun, sky
+# ---------------------------------------------------------------------------
+
+func _build_palettes() -> void:
+	_palette_stops = [
+		{
+			"sky_top": Color(0.42, 0.72, 0.87), "sky_hor": Color(1.0, 0.85, 0.66),
+			"sun": Color(1.0, 0.91, 0.64), "sea_deep": Color(0.02, 0.30, 0.42),
+			"sea_shallow": Color(0.32, 0.70, 0.62), "sand": Color(0.93, 0.82, 0.58),
+			"sand_wet": Color(0.74, 0.60, 0.40), "grass": Color(0.20, 0.44, 0.20),
+			"rock": Color(0.45, 0.46, 0.50),
+		},
+		{
+			"sky_top": Color(0.18, 0.62, 0.85), "sky_hor": Color(0.75, 0.94, 0.97),
+			"sun": Color(1.0, 0.97, 0.79), "sea_deep": Color(0.01, 0.28, 0.42),
+			"sea_shallow": Color(0.30, 0.74, 0.68), "sand": Color(0.94, 0.84, 0.60),
+			"sand_wet": Color(0.78, 0.62, 0.41), "grass": Color(0.16, 0.42, 0.18),
+			"rock": Color(0.50, 0.51, 0.55),
+		},
+		{
+			"sky_top": Color(0.34, 0.27, 0.50), "sky_hor": Color(1.0, 0.62, 0.42),
+			"sun": Color(1.0, 0.70, 0.28), "sea_deep": Color(0.10, 0.20, 0.32),
+			"sea_shallow": Color(0.42, 0.60, 0.54), "sand": Color(0.90, 0.68, 0.45),
+			"sand_wet": Color(0.68, 0.48, 0.31), "grass": Color(0.15, 0.34, 0.17),
+			"rock": Color(0.40, 0.38, 0.45),
+		},
+	]
+
+
+func _palette() -> Dictionary:
+	var t := clampf(params.sun_time, 0.0, 1.0)
+	var a: Dictionary
+	var b: Dictionary
+	var f: float
+	if t < 0.45:
+		a = _palette_stops[0]
+		b = _palette_stops[1]
+		f = t / 0.45
+	else:
+		a = _palette_stops[1]
+		b = _palette_stops[2]
+		f = (t - 0.45) / 0.55
+	var out := {}
+	for key in (a as Dictionary).keys():
+		out[key] = (a[key] as Color).lerp(b[key] as Color, f)
+	# Palette stops are authored display-referred; ground/sea entries are
+	# converted to linear here so they don't blow out under the sun.
+	for key in ["sand", "sand_wet", "grass", "rock"]:
+		var c: Color = out[key]
+		out[key] = Color(c.r * c.r, c.g * c.g, c.b * c.b, c.a)
+	for key in ["sea_deep", "sea_shallow"]:
+		out[key] = (out[key] as Color).darkened(0.35)
+	return out
+
+
+func _create_environment_and_lights() -> void:
+	_current_pal = _palette()
+	var we := WorldEnvironment.new()
+	add_child(we)
+	_env = Environment.new()
+	var sky := Sky.new()
+	_sky_mat = ProceduralSkyMaterial.new()
+	sky.sky_material = _sky_mat
+	_env.background_mode = Environment.BG_SKY
+	_env.sky = sky
+	_env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
+	_env.ambient_light_energy = 0.38
+	_env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
+	_env.tonemap_mode = Environment.TONE_MAPPER_ACES
+	_env.tonemap_exposure = 0.95
+	_env.adjustment_enabled = true
+	_env.adjustment_saturation = 1.08
+	_env.adjustment_contrast = 1.03
+	_env.fog_enabled = true
+	_env.fog_density = 0.00028
+	_env.fog_sky_affect = 0.35
+	we.environment = _env
+
+	_sun_light = DirectionalLight3D.new()
+	_sun_light.shadow_enabled = true
+	_sun_light.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
+	_sun_light.directional_shadow_max_distance = 500.0
+	add_child(_sun_light)
+
+
+func _apply_sun() -> void:
+	var pal := _palette()
+	_current_pal = pal
+	var st := clampf(params.sun_time, 0.0, 1.0)
+	var el := lerpf(0.16, 0.72, sin(st * PI))
+	var az := lerpf(-1.05, 1.05, st)
+	# Sun over the ocean (behind the default camera) so wave faces and the
+	# beach face are lit toward the viewer; glitter path included.
+	_sun_dir = Vector3(sin(az) * cos(el), sin(el), -cos(az) * cos(el)).normalized()
+	_sun_color = pal["sun"]
+	if _sun_light != null:
+		_sun_light.look_at_from_position(Vector3.ZERO, -_sun_dir, Vector3.UP)
+		_sun_light.light_color = _sun_color
+		_sun_light.light_energy = lerpf(0.95, 1.3, sin(st * PI))
+	if _sky_mat != null:
+		_sky_mat.sky_top_color = pal["sky_top"]
+		_sky_mat.sky_horizon_color = pal["sky_hor"]
+		_sky_mat.ground_bottom_color = (pal["sea_deep"] as Color).darkened(0.3)
+		_sky_mat.ground_horizon_color = pal["sky_hor"]
+	if _env != null:
+		var hor: Color = pal["sky_hor"]
+		_env.ambient_light_color = hor.lerp(pal["sky_top"] as Color, 0.4)
+		_env.fog_light_color = hor
+	_sun_sig = params.sun_time
+	if _ocean_mat != null:
+		_apply_water_uniforms()
+
+
+func _create_camera() -> void:
+	_camera = Camera3D.new()
+	_camera.fov = 55.0
+	_camera.far = 2000.0
+	_camera.current = true
+	add_child(_camera)
+
+
+# ---------------------------------------------------------------------------
+# Ocean + terrain meshes
+# ---------------------------------------------------------------------------
+
+func _grid_indices(nx: int, nz: int) -> PackedInt32Array:
+	var idx := PackedInt32Array()
+	for iz in nz:
+		for ix in nx:
+			var a := iz * (nx + 1) + ix
+			var b := a + 1
+			var c := a + nx + 1
+			var d := c + 1
+			idx.append_array([a, b, c, b, d, c])
+	return idx
+
+
+func _build_ocean() -> void:
+	var nx := 190
+	var nz := 150
+	var x0 := -420.0
+	var x1 := 420.0
+	var z0 := -420.0
+	var z1 := 70.0
+	var verts := PackedVector3Array()
+	var normals := PackedVector3Array()
+	for iz in range(nz + 1):
+		var z := lerpf(z0, z1, float(iz) / float(nz))
+		for ix in range(nx + 1):
+			var x := lerpf(x0, x1, float(ix) / float(nx))
+			verts.append(Vector3(x, 0, z))
+			normals.append(Vector3.UP)
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_INDEX] = _grid_indices(nx, nz)
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+
+	_ocean_mat = ShaderMaterial.new()
+	_ocean_mat.shader = load(WATER_SHADER)
+	var mi := MeshInstance3D.new()
+	mi.mesh = mesh
+	mi.material_override = _ocean_mat
+	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(mi)
+
+
+func _apply_water_uniforms() -> void:
+	if spectrum == null or _ocean_mat == null or _current_pal.is_empty():
+		return
+	var sky_reflect: Color = (_current_pal["sky_hor"] as Color).lerp(_current_pal["sky_top"] as Color, 0.35)
+	spectrum.apply_to_material(_ocean_mat, _sun_dir, _sun_color, sky_reflect, _current_pal["sea_deep"], _current_pal["sea_shallow"])
+	_ocean_mat.set_shader_parameter("u_time", sim_time)
+
+
+func _build_terrain() -> void:
+	var pal := _current_pal if not _current_pal.is_empty() else _palette()
+	var nx := 140
+	var nz := 100
+	var x0 := -420.0
+	var x1 := 420.0
+	var z0 := -420.0
+	var z1 := 110.0
+	var elevs := PackedFloat32Array()
+	elevs.resize((nx + 1) * (nz + 1))
+	for iz in range(nz + 1):
+		var z := lerpf(z0, z1, float(iz) / float(nz))
+		for ix in range(nx + 1):
+			var x := lerpf(x0, x1, float(ix) / float(nx))
+			elevs[iz * (nx + 1) + ix] = TerrainProfile.elevation_at(x, z, params)
+
+	var verts := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var colors := PackedColorArray()
+	var ph := TerrainProfile.seed_phases(params)
+	var sand: Color = pal["sand"]
+	var wet: Color = pal["sand_wet"]
+	var grass: Color = pal["grass"]
+	var rock: Color = pal["rock"]
+	var shallow_tint: Color = pal["sea_shallow"]
+	for iz in range(nz + 1):
+		var z := lerpf(z0, z1, float(iz) / float(nz))
+		for ix in range(nx + 1):
+			var x := lerpf(x0, x1, float(ix) / float(nx))
+			var e := elevs[iz * (nx + 1) + ix]
+			verts.append(Vector3(x, e, z))
+			var ix0 := maxi(ix - 1, 0)
+			var ix1 := mini(ix + 1, nx)
+			var iz0 := maxi(iz - 1, 0)
+			var iz1 := mini(iz + 1, nz)
+			var gx := (elevs[iz * (nx + 1) + ix1] - elevs[iz * (nx + 1) + ix0]) / maxf((ix1 - ix0) * (x1 - x0) / float(nx), 0.001)
+			var gz := (elevs[iz1 * (nx + 1) + ix] - elevs[iz0 * (nx + 1) + ix]) / maxf((iz1 - iz0) * (z1 - z0) / float(nz), 0.001)
+			var nrm := Vector3(-gx, 1.0, -gz).normalized()
+			normals.append(nrm)
+			var grad_mag := Vector2(gx, gz).length()
+			var patch := clampf(0.5 + 0.5 * sin(x * 0.11 + ph.x) * sin(z * 0.09 + ph.y) + 0.25 * sin(x * 0.03 - z * 0.05), 0.0, 1.0)
+			var col: Color
+			if e < -0.35:
+				col = wet.lerp(sand, clampf((e + 6.0) / 6.0, 0.0, 1.0))
+				col = col.lerp(shallow_tint.darkened(0.25), clampf(-e / 14.0, 0.0, 0.65))
+			elif e < 0.28:
+				col = wet
+			elif e < 2.4:
+				col = sand.lightened(patch * 0.06 - 0.03)
+			else:
+				col = grass.lerp(sand, clampf(patch * 0.55 - 0.38, 0.0, 1.0))
+			var head := TerrainProfile.ss(175.0, 260.0, absf(x))
+			var rock_f := head * maxf(TerrainProfile.ss(0.55, 1.15, grad_mag), TerrainProfile.ss(2.0, 6.0, e) * 0.35)
+			if rock_f > 0.01:
+				col = col.lerp(rock.lerp(rock.darkened(0.35), patch), clampf(rock_f, 0.0, 0.9))
+			colors.append(col)
+
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_COLOR] = colors
+	arrays[Mesh.ARRAY_INDEX] = _grid_indices(nx, nz)
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+
+	if _terrain_instance == null:
+		_terrain_material = StandardMaterial3D.new()
+		_terrain_material.vertex_color_use_as_albedo = true
+		_terrain_material.roughness = 0.95
+		_terrain_material.metallic = 0.0
+		_terrain_instance = MeshInstance3D.new()
+		_terrain_instance.material_override = _terrain_material
+		add_child(_terrain_instance)
+	_terrain_instance.mesh = mesh
+
+
+# ---------------------------------------------------------------------------
+# Decor: palms, rocks, grass, props, clouds (rebuilt on seed / terrain change)
+# ---------------------------------------------------------------------------
+
+func _create_decor() -> void:
+	_decor_root = Node3D.new()
+	add_child(_decor_root)
+	_rebuild_decor()
+
+
+func _rebuild_decor() -> void:
+	if _decor_root == null:
+		return
+	for child in _decor_root.get_children():
+		_decor_root.remove_child(child)
+		child.queue_free()
+	_palms.clear()
+	_clouds.clear()
+	var rng := RandomNumberGenerator.new()
+	rng.seed = params.wave_seed * 31 + 777
+
+	# Palms on the dune face.
+	var palm_specs := [
+		[-150.0, 16.0, 13.0, -0.16], [-62.0, 24.0, 10.5, -0.08],
+		[88.0, 20.0, 12.0, 0.1], [168.0, 15.0, 9.0, 0.16],
+	]
+	for spec in palm_specs:
+		var px: float = spec[0]
+		var pz := TerrainProfile.shore_z_at(px, params) + float(spec[1])
+		var palm := _build_palm(float(spec[2]), float(spec[3]), rng)
+		palm.position = Vector3(px, TerrainProfile.elevation_at(px, pz, params) - 0.15, pz)
+		_decor_root.add_child(palm)
+		_palms.append({"node": palm, "phase": rng.randf_range(0.0, TAU)})
+
+	# Headland rocks.
+	var rock_mat := _std_mat(Color(0.48, 0.49, 0.52), 0.95)
+	for i in 8:
+		var side := -1.0 if i % 2 == 0 else 1.0
+		var rx := side * rng.randf_range(198.0, 262.0)
+		var rz := TerrainProfile.shore_z_at(rx, params) + rng.randf_range(-14.0, 16.0)
+		var rock := MeshInstance3D.new()
+		var rms := SphereMesh.new()
+		rms.radial_segments = 8
+		rms.rings = 5
+		rms.radius = 0.5
+		rms.height = 1.0
+		rock.mesh = rms
+		var rs := rng.randf_range(2.2, 5.2)
+		rock.scale = Vector3(rs * rng.randf_range(0.8, 1.4), rs * rng.randf_range(0.45, 0.75), rs * rng.randf_range(0.8, 1.3))
+		rock.position = Vector3(rx, TerrainProfile.elevation_at(rx, rz, params) + rs * 0.16, rz)
+		rock.rotation = Vector3(rng.randf_range(0, TAU), rng.randf_range(0, TAU), rng.randf_range(0, TAU))
+		rock.material_override = rock_mat
+		_decor_root.add_child(rock)
+
+	# Grass tufts on the dunes.
+	var grass_mat := _std_mat(Color(0.3, 0.62, 0.3), 0.95)
+	for i in 18:
+		var gx2 := rng.randf_range(-245.0, 245.0)
+		var gz2 := TerrainProfile.shore_z_at(gx2, params) + rng.randf_range(24.0, 62.0)
+		var ge := TerrainProfile.elevation_at(gx2, gz2, params)
+		if ge < 1.0:
+			continue
+		for j in 3:
+			var tuft := MeshInstance3D.new()
+			var cm := CylinderMesh.new()
+			cm.top_radius = 0.0
+			cm.bottom_radius = 0.16
+			cm.height = rng.randf_range(0.6, 1.0)
+			cm.radial_segments = 5
+			tuft.mesh = cm
+			tuft.position = Vector3(gx2 + rng.randf_range(-0.5, 0.5), ge + 0.3, gz2 + rng.randf_range(-0.5, 0.5))
+			tuft.rotation.z = rng.randf_range(-0.3, 0.3)
+			tuft.material_override = grass_mat
+			_decor_root.add_child(tuft)
+
+	# Umbrella + towel.
+	var ux := 58.0
+	var uz := TerrainProfile.shore_z_at(ux, params) + 10.0
+	var umb_root := Node3D.new()
+	umb_root.position = Vector3(ux, TerrainProfile.elevation_at(ux, uz, params), uz)
+	_decor_root.add_child(umb_root)
+	var pole_pivot := Node3D.new()
+	pole_pivot.rotation.z = 0.18
+	umb_root.add_child(pole_pivot)
+	var pole := MeshInstance3D.new()
+	var pole_mesh := CylinderMesh.new()
+	pole_mesh.top_radius = 0.035
+	pole_mesh.bottom_radius = 0.035
+	pole_mesh.height = 2.3
+	pole_mesh.radial_segments = 6
+	pole.mesh = pole_mesh
+	pole.position = Vector3(0, 1.15, 0)
+	pole.material_override = _std_mat(Color(0.6, 0.48, 0.34), 0.7)
+	pole_pivot.add_child(pole)
+	var canopy := MeshInstance3D.new()
+	var can_mesh := CylinderMesh.new()
+	can_mesh.top_radius = 0.12
+	can_mesh.bottom_radius = 1.5
+	can_mesh.height = 0.5
+	can_mesh.radial_segments = 10
+	canopy.mesh = can_mesh
+	canopy.position = Vector3(0, 2.3, 0)
+	canopy.material_override = _std_mat(Color(0.95, 0.42, 0.32), 0.7)
+	pole_pivot.add_child(canopy)
+
+	var tx := -46.0
+	var tz := TerrainProfile.shore_z_at(tx, params) + 7.0
+	var towel := MeshInstance3D.new()
+	var tow_mesh := BoxMesh.new()
+	tow_mesh.size = Vector3(1.1, 0.05, 2.0)
+	towel.mesh = tow_mesh
+	towel.position = Vector3(tx, TerrainProfile.elevation_at(tx, tz, params) + 0.08, tz)
+	towel.rotation.y = 0.5
+	towel.material_override = _std_mat(Color(0.16, 0.62, 0.74), 0.9)
+	_decor_root.add_child(towel)
+
+	# Clouds: flattened sphere clusters drifting on sim time.
+	var cloud_mat := _std_mat(Color(1, 1, 1), 1.0)
+	for i in 6:
+		var cloud := Node3D.new()
+		var cx := rng.randf_range(-300.0, 300.0)
+		var cy := rng.randf_range(55.0, 85.0)
+		var cz := rng.randf_range(-280.0, 120.0)
+		cloud.position = Vector3(cx, cy, cz)
+		for j in 4:
+			var puff := MeshInstance3D.new()
+			var ps := SphereMesh.new()
+			ps.radial_segments = 10
+			ps.rings = 6
+			ps.radius = 0.5
+			ps.height = 1.0
+			puff.mesh = ps
+			puff.scale = Vector3(rng.randf_range(10.0, 22.0), rng.randf_range(2.4, 4.0), rng.randf_range(6.0, 11.0))
+			puff.position = Vector3(rng.randf_range(-8.0, 8.0), rng.randf_range(-0.8, 0.8), rng.randf_range(-2.5, 2.5))
+			puff.material_override = cloud_mat
+			puff.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+			cloud.add_child(puff)
+		_decor_root.add_child(cloud)
+		_clouds.append({"node": cloud, "base_x": cx, "speed": rng.randf_range(1.2, 3.2)})
+
+
+func _build_palm(height: float, lean: float, rng: RandomNumberGenerator) -> Node3D:
+	var root := Node3D.new()
+	var top := Vector3(lean * height * 0.55, height, 0)
+	var ctrl := Vector3(lean * height * 0.18, height * 0.5, 0)
+	var pts: Array[Vector2] = []
+	for i in range(6):
+		var t := float(i) / 5.0
+		var u := 1.0 - t
+		var px2 := ctrl.x * (2.0 * u * t) + top.x * (t * t)
+		var py2 := ctrl.y * (2.0 * u * t) + top.y * (t * t)
+		pts.append(Vector2(px2, py2))
+	var browns := [_std_mat(Color(0.55, 0.4, 0.25), 0.95), _std_mat(Color(0.45, 0.32, 0.2), 0.95)]
+	for i in range(pts.size() - 1):
+		var a3 := Vector3(pts[i].x, pts[i].y, 0)
+		var b3 := Vector3(pts[i + 1].x, pts[i + 1].y, 0)
+		var seg := MeshInstance3D.new()
+		var cm := CylinderMesh.new()
+		cm.top_radius = lerpf(0.22, 0.13, float(i + 1) / float(pts.size() - 1))
+		cm.bottom_radius = lerpf(0.28, 0.16, float(i) / float(pts.size() - 1))
+		cm.height = a3.distance_to(b3) + 0.05
+		cm.radial_segments = 7
+		seg.mesh = cm
+		var q := Quaternion(Vector3.UP, (b3 - a3).normalized())
+		seg.transform = Transform3D(Basis(q), (a3 + b3) * 0.5)
+		seg.material_override = browns[i % 2]
+		root.add_child(seg)
+	# Fronds.
+	var greens := [_std_mat(Color(0.18, 0.55, 0.27), 0.9), _std_mat(Color(0.24, 0.64, 0.3), 0.9), _std_mat(Color(0.14, 0.47, 0.24), 0.9)]
+	var crown := Node3D.new()
+	crown.position = Vector3(top.x, top.y, top.z)
+	root.add_child(crown)
+	for i in 7:
+		var holder := Node3D.new()
+		holder.rotation.y = TAU * float(i) / 7.0 + rng.randf_range(-0.15, 0.15)
+		holder.rotation.x = -rng.randf_range(0.12, 0.85)
+		crown.add_child(holder)
+		var leaf := MeshInstance3D.new()
+		var lm := SphereMesh.new()
+		lm.radial_segments = 8
+		lm.rings = 4
+		lm.radius = 0.5
+		lm.height = 1.0
+		leaf.mesh = lm
+		var llen := height * rng.randf_range(0.3, 0.4)
+		leaf.scale = Vector3(0.9, 0.16, llen * 1.15)
+		leaf.position = Vector3(0, 0, -llen * 0.52)
+		leaf.material_override = greens[i % 3]
+		holder.add_child(leaf)
+	for i in 2:
+		var nut := MeshInstance3D.new()
+		var nm := SphereMesh.new()
+		nm.radial_segments = 8
+		nm.rings = 5
+		nm.radius = 0.17
+		nm.height = 0.34
+		nut.mesh = nm
+		nut.position = Vector3(rng.randf_range(-0.2, 0.2), -0.2, rng.randf_range(-0.2, 0.2))
+		nut.material_override = _std_mat(Color(0.42, 0.3, 0.18), 0.9)
+		crown.add_child(nut)
+	return root
+
+
+func _create_buoys() -> void:
+	var anchors := [Vector3(-110, 0, -170), Vector3(80, 0, -215), Vector3(175, 0, -75)]
+	for i in anchors.size():
+		var node := Node3D.new()
+		var base_c := MeshInstance3D.new()
+		var cm := CylinderMesh.new()
+		cm.top_radius = 0.18
+		cm.bottom_radius = 0.55
+		cm.height = 1.1
+		cm.radial_segments = 10
+		base_c.mesh = cm
+		base_c.material_override = _std_mat(Color(0.92, 0.32, 0.22), 0.6)
+		node.add_child(base_c)
+		var band := MeshInstance3D.new()
+		var bm := CylinderMesh.new()
+		bm.top_radius = 0.42
+		bm.bottom_radius = 0.48
+		bm.height = 0.3
+		bm.radial_segments = 10
+		band.mesh = bm
+		band.position = Vector3(0, 0.1, 0)
+		band.material_override = _std_mat(Color.WHITE, 0.6)
+		node.add_child(band)
+		var tip := MeshInstance3D.new()
+		var tm := SphereMesh.new()
+		tm.radial_segments = 8
+		tm.rings = 5
+		tm.radius = 0.18
+		tm.height = 0.36
+		tip.mesh = tm
+		tip.position = Vector3(0, 0.68, 0)
+		tip.material_override = _std_mat(Color(0.92, 0.32, 0.22), 0.6)
+		node.add_child(tip)
+		add_child(node)
+		_buoys.append({"node": node, "anchor": anchors[i], "phase": float(i) * 2.1})
+
+
+# ---------------------------------------------------------------------------
+# Break-line guide
+# ---------------------------------------------------------------------------
+
+func _create_guides() -> void:
+	_guide_material = StandardMaterial3D.new()
+	_guide_material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	_guide_material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	_guide_material.albedo_color = Color(0.98, 0.4, 0.3, 0.85)
+	_guide_material.cull_mode = BaseMaterial3D.CULL_DISABLED
+	_guide_material.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	_guide_instance = MeshInstance3D.new()
+	_guide_instance.material_override = _guide_material
+	_guide_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_guide_instance.visible = false
+	add_child(_guide_instance)
+
+
+func _update_guides() -> void:
+	if _guide_instance == null:
+		return
+	_guide_instance.visible = params.show_guides
+	if not params.show_guides:
+		return
+	var verts := PackedVector3Array()
+	var normals := PackedVector3Array()
+	var idx := PackedInt32Array()
+	var steps := 49
+	for i in steps:
+		var x := lerpf(-240.0, 240.0, float(i) / float(steps - 1))
+		var bu := spectrum.break_u_at(x)
+		var z := TerrainProfile.shore_z_at(x, params) - maxf(bu, 2.0)
+		var y := spectrum.height_at(x, z, sim_time) + 0.6
+		verts.append(Vector3(x, y, z - 1.0))
+		verts.append(Vector3(x, y, z + 1.0))
+		normals.append(Vector3.UP)
+		normals.append(Vector3.UP)
+		if i > 0:
+			var a := (i - 1) * 2
+			idx.append_array([a, a + 2, a + 1, a + 1, a + 2, a + 3])
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = verts
+	arrays[Mesh.ARRAY_NORMAL] = normals
+	arrays[Mesh.ARRAY_INDEX] = idx
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	_guide_instance.mesh = mesh
+
+
+# ---------------------------------------------------------------------------
+# Frame
+# ---------------------------------------------------------------------------
+
+func _process(delta: float) -> void:
+	if _self_test_done:
+		return
+	_raw_time += delta
+	var sdt := 0.0 if params.paused else delta * params.sim_speed
+	sim_time += sdt
+
+	# Parameter signatures -> spectrum / terrain / sun refresh.
+	var wave_sig := _wave_signature()
+	if wave_sig != _wave_sig:
+		_wave_sig = wave_sig
+		spectrum.build(params)
+		_apply_water_uniforms()
+		_guide_timer = 0.0
+	var terr_sig := _terrain_signature()
+	if terr_sig != _terrain_sig:
+		_terrain_sig = terr_sig
+		_terrain_rebuild_at = _raw_time + 0.15
+	if _terrain_rebuild_at > 0.0 and _raw_time >= _terrain_rebuild_at:
+		_terrain_rebuild_at = -1.0
+		_build_terrain()
+		_rebuild_decor()
+		_apply_water_uniforms()
+		_guide_timer = 0.0
+	if absf(params.sun_time - _sun_sig) > 0.0005:
+		_apply_sun()
+
+	# Water uniforms that change with intensity/sets every frame.
+	if _ocean_mat != null:
+		_ocean_mat.set_shader_parameter("u_time", sim_time)
+		_ocean_mat.set_shader_parameter("u_gamma", params.gamma())
+		_ocean_mat.set_shader_parameter("u_foam_intensity", params.break_intensity)
+		_ocean_mat.set_shader_parameter("u_group_strength", spectrum.group_strength())
+		_ocean_mat.set_shader_parameter("u_stokes_base", spectrum.stokes_base())
+
+	# Surfer input (camera-relative WASD / arrows).
+	var input_vec := _read_move_input()
+	var space_now := Input.is_physical_key_pressed(KEY_SPACE)
+	if space_now and not _prev_space:
+		surfer.request_hop()
+	_prev_space = space_now
+	surfer.update_physics(sdt, input_vec, sim_time)
+
+	# Ambience: clouds drift, palms sway, buoys bob on the physics surface.
+	for c in _clouds:
+		var node: Node3D = c["node"]
+		node.position.x = fposmod(float(c["base_x"]) + sim_time * float(c["speed"]) + 320.0, 640.0) - 320.0
+	for entry in _palms:
+		var pnode: Node3D = entry["node"]
+		var ph: float = entry["phase"]
+		var sway := sin(sim_time * 1.15 + ph) * (0.012 + absf(params.wind) * 0.03) + params.wind * 0.02
+		pnode.rotation.z = sway
+		pnode.rotation.x = sin(sim_time * 0.9 + ph * 1.7) * 0.008
+	for b in _buoys:
+		var bnode: Node3D = b["node"]
+		var anchor: Vector3 = b["anchor"]
+		var bphase: float = b["phase"]
+		var bx := anchor.x + sin(sim_time * 0.05 + bphase) * 3.0
+		var bz := anchor.z + cos(sim_time * 0.04 + bphase) * 2.0
+		var by := spectrum.height_at(bx, bz, sim_time) + 0.05
+		bnode.global_position = Vector3(bx, by, bz)
+		var bn := spectrum.normal_at(bx, bz, sim_time)
+		var bfwd := Vector3(spectrum.main_dir.x, 0, spectrum.main_dir.y)
+		var bflat := bfwd - bn * bfwd.dot(bn)
+		if bflat.length() > 0.05:
+			var desired := Basis.looking_at(bflat.normalized(), bn) * Basis(Vector3.UP, bphase + sim_time * 0.05)
+			var wgt := clampf(delta * 4.0, 0.0, 1.0)
+			bnode.global_transform.basis = Basis(bnode.global_transform.basis.get_rotation_quaternion().slerp(desired.get_rotation_quaternion(), wgt))
+
+	_guide_timer += delta
+	if params.show_guides and _guide_timer > 0.35:
+		_guide_timer = 0.0
+		_update_guides()
+	elif not params.show_guides and _guide_instance.visible:
+		_guide_instance.visible = false
+
+	_update_camera(delta)
+
+	_status_timer += delta
+	if _status_timer > 0.12:
+		_status_timer = 0.0
+		if panel != null:
+			panel.call("set_status", _status_text())
+
+
+func _read_move_input() -> Vector2:
+	if _camera == null:
+		return Vector2.ZERO
+	var fwd3 := -_camera.global_transform.basis.z
+	fwd3.y = 0.0
+	if fwd3.length() < 0.01:
+		fwd3 = Vector3(0, 0, 1)
+	fwd3 = fwd3.normalized()
+	var right3 := _camera.global_transform.basis.x
+	right3.y = 0.0
+	if right3.length() < 0.01:
+		right3 = Vector3.RIGHT
+	right3 = right3.normalized()
+	var along := 0.0
+	var strafe := 0.0
+	if Input.is_physical_key_pressed(KEY_W) or Input.is_physical_key_pressed(KEY_UP):
+		along += 1.0
+	if Input.is_physical_key_pressed(KEY_S) or Input.is_physical_key_pressed(KEY_DOWN):
+		along -= 1.0
+	if Input.is_physical_key_pressed(KEY_D) or Input.is_physical_key_pressed(KEY_RIGHT):
+		strafe += 1.0
+	if Input.is_physical_key_pressed(KEY_A) or Input.is_physical_key_pressed(KEY_LEFT):
+		strafe -= 1.0
+	var v := Vector2(right3.x, right3.z) * strafe + Vector2(fwd3.x, fwd3.z) * along
+	if v.length() > 1.0:
+		v = v.normalized()
+	return v
+
+
+func _status_text() -> String:
+	var hgt := spectrum.height_at(surfer.pos.x, surfer.pos.z, sim_time)
+	var prefix := "PAUSED · " if params.paused else ""
+	var cam := "Follow cam" if _cam_follow else "Overview cam"
+	return "%s%s · %.0f km/h · face %.1f m\nHs %.1f m · Tp %.1f s · L %.0f m · gamma %.2f · break %.0f m out · %s" % [
+		prefix, surfer.state_label, surfer.speed_kmh(), hgt,
+		params.wave_height_m, params.swell_period_s, spectrum.peak_length,
+		params.gamma(), spectrum.break_u, cam,
+	]
+
+
+# ---------------------------------------------------------------------------
+# Input: orbit camera, keys
+# ---------------------------------------------------------------------------
+
+func _wave_signature() -> String:
+	return "%d|%.3f|%.2f|%.1f|%.3f|%.3f" % [
+		params.wave_seed, params.wave_height_m, params.swell_period_s,
+		params.wave_direction_deg, params.steepness, params.wind,
+	]
+
+
+func _terrain_signature() -> String:
+	return "%d|%.3f|%.3f|%.1f|%.2f|%.1f|%.3f" % [
+		params.wave_seed, params.tide, params.beach_slope,
+		params.bar_position_m, params.sandbar_height, params.deep_depth_m,
+		params.break_intensity,
+	]
+
+
+func _refresh_signatures() -> void:
+	_wave_sig = _wave_signature()
+	_terrain_sig = _terrain_signature()
+
+
+func _toggle_camera() -> void:
+	_cam_follow = not _cam_follow
+	if panel != null:
+		panel.call("set_camera_mode", _cam_follow)
+	if _cam_follow:
+		_cam_yaw = 0.0
+		_cam_pitch = 0.30
+		_cam_dist = 9.5
+	else:
+		_cam_yaw = 0.0
+		_cam_pitch = 0.42
+		_cam_dist = 72.0
+	_cam_snap = true
+
+
+func _randomize_seed() -> void:
+	params.wave_seed = int(Time.get_unix_time_from_system()) % 100000 + randi() % 1000
+	spectrum.build(params)
+	_apply_water_uniforms()
+	_build_terrain()
+	_rebuild_decor()
+	_refresh_signatures()
+	_guide_timer = 0.0
+	_update_guides()
+
+
+func _unhandled_input(event: InputEvent) -> void:
+	if event is InputEventMouseButton:
+		var mb := event as InputEventMouseButton
+		if mb.button_index == MOUSE_BUTTON_RIGHT:
+			_orbit_dragging = mb.pressed
+		elif mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_UP:
+			_cam_dist = clampf(_cam_dist * 0.9, 8.0, 420.0)
+		elif mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+			_cam_dist = clampf(_cam_dist * 1.1, 8.0, 420.0)
+	elif event is InputEventMouseMotion and _orbit_dragging:
+		var mm := event as InputEventMouseMotion
+		_cam_yaw -= mm.relative.x * 0.005
+		_cam_pitch = clampf(_cam_pitch - mm.relative.y * 0.004, 0.08, 1.35)
+	elif event is InputEventKey:
+		var k := event as InputEventKey
+		if k.pressed and not k.echo:
+			match k.keycode:
+				KEY_C:
+					_toggle_camera()
+				KEY_H:
+					if panel != null:
+						var vis: bool = panel.call("is_panel_visible")
+						panel.call("set_panel_visible", not vis)
+				KEY_G:
+					params.show_guides = not params.show_guides
+					if panel != null:
+						panel.call("refresh_from_params")
+					_update_guides()
+				KEY_P:
+					params.paused = not params.paused
+					if panel != null:
+						panel.call("refresh_from_params")
+				KEY_R:
+					_randomize_seed()
+
+
+func _update_camera(delta: float) -> void:
+	if _camera == null:
+		return
+	var target := Vector3(0, 1, -20)
+	if _cam_follow and surfer != null:
+		target = surfer.global_position + Vector3(0, 1.4, 0)
+	var offset := Vector3(
+		sin(_cam_yaw) * cos(_cam_pitch),
+		sin(_cam_pitch),
+		-cos(_cam_yaw) * cos(_cam_pitch),
+	) * _cam_dist
+	if _cam_snap:
+		_cam_target_smooth = target
+		_camera.global_position = target + offset
+		_cam_snap = false
+	else:
+		var wt := 1.0 - exp(-delta * 5.0)
+		_cam_target_smooth = _cam_target_smooth.lerp(target, wt)
+		var desired := _cam_target_smooth + offset
+		var wc := 1.0 - exp(-delta * 4.5)
+		_camera.global_position = _camera.global_position.lerp(desired, wc)
+	if _camera.global_position.distance_squared_to(_cam_target_smooth) > 0.01:
+		_camera.look_at(_cam_target_smooth, Vector3.UP)
+
+
+# ---------------------------------------------------------------------------
+# Self-test (headless): godot --headless --path . -- --wave-self-test
+# ---------------------------------------------------------------------------
+
+func _run_self_test() -> int:
+	var ok := true
+	for preset_name in OceanParams.preset_names():
+		var p := OceanParams.new()
+		p.apply_preset(String(preset_name))
+		var spec := WaveSpectrum3D.new()
+		spec.build(p)
+		var finite := true
+		var x := -200.0
+		while x <= 200.0 and finite:
+			var z := -260.0
+			while z <= 60.0:
+				var h := spec.height_at(x, z, 1.37)
+				var e := TerrainProfile.elevation_at(x, z, p)
+				if is_nan(h) or is_inf(h) or is_nan(e) or is_inf(e):
+					finite = false
+					break
+				z += 40.0
+			x += 40.0
+		if not finite:
+			ok = false
+			print("WAVE3D_SELF_TEST preset '", preset_name, "' non-finite heights")
+			continue
+		var s := Surfer3D.new()
+		s.setup(p, spec, Vector3(0, 0, -90))
+		var start := s.pos
+		for i in 60 * 25:
+			var inp := Vector2(sin(float(i) * 0.01), cos(float(i) * 0.008))
+			s.update_physics(1.0 / 60.0, inp, float(i) / 60.0)
+			if is_nan(s.pos.x) or is_nan(s.pos.z) or is_inf(s.vel.x):
+				ok = false
+				print("WAVE3D_SELF_TEST preset '", preset_name, "' surfer non-finite")
+				break
+		var moved := Vector2(s.pos.x - start.x, s.pos.z - start.z).length()
+		print("WAVE3D preset '", preset_name, "' Hs=", p.wave_height_m,
+			" L=", snappedi(spec.peak_length, 1), " break_u=", snappedi(spec.break_u, 1),
+			" break_depth=", snappedf(spec.break_depth, 0.1),
+			" surfer_moved=", snappedi(moved, 1))
+		if moved < 3.0:
+			ok = false
+	print("WAVE3D_SELF_TEST ", "PASS" if ok else "FAIL")
+	return 0 if ok else 1
