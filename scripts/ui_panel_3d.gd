@@ -3,7 +3,7 @@ extends CanvasLayer
 ## presets, camera mode, live read-out. Built in code (scene stays a stub).
 
 signal seed_changed
-signal camera_toggle_requested
+signal camera_mode_requested(mode: int)
 
 const INK := Color(0.09, 0.23, 0.29)
 const TEAL := Color(0.05, 0.48, 0.62)
@@ -17,7 +17,7 @@ var _status_label: Label
 var _pause_button: Button
 var _guides_check: CheckBox
 var _shape_option: OptionButton
-var _camera_button: Button
+var _camera_buttons: Array[Button] = []
 var _sliders: Dictionary = {}
 var _value_labels: Dictionary = {}
 
@@ -180,6 +180,20 @@ func setup(p: OceanParams) -> void:
 	_guides_check.toggled.connect(func(on: bool) -> void: params.show_guides = on)
 	outer.add_child(_guides_check)
 
+	var cam_row := HBoxContainer.new()
+	cam_row.add_theme_constant_override("separation", 6)
+	outer.add_child(cam_row)
+	var cam_label := _make_label("CAMERA", 11, Color(0.35, 0.55, 0.6))
+	cam_row.add_child(cam_label)
+	for ci in 3:
+		var b := _make_button(["Overview", "Follow", "Side"][ci])
+		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		b.modulate = Color(1.3, 1.3, 1.3) if ci == 0 else Color(0.8, 0.85, 0.9)
+		var mode := ci
+		b.pressed.connect(func() -> void: camera_mode_requested.emit(mode))
+		cam_row.add_child(b)
+		_camera_buttons.append(b)
+
 	var foot_row := HBoxContainer.new()
 	foot_row.add_theme_constant_override("separation", 6)
 	outer.add_child(foot_row)
@@ -189,10 +203,6 @@ func setup(p: OceanParams) -> void:
 		params.paused = not params.paused
 		refresh_from_params())
 	foot_row.add_child(_pause_button)
-	_camera_button = _make_button("Follow surfer")
-	_camera_button.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_camera_button.pressed.connect(func() -> void: camera_toggle_requested.emit())
-	foot_row.add_child(_camera_button)
 	var random_btn := _make_button("Random ocean")
 	random_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	random_btn.pressed.connect(func() -> void:
@@ -200,7 +210,7 @@ func setup(p: OceanParams) -> void:
 		seed_changed.emit())
 	foot_row.add_child(random_btn)
 
-	var help := _make_label("WASD/arrows paddle & steer · Space hop · C camera · drag right-mouse orbit · wheel zoom · H panel · G guide · P pause", 11, Color(0.4, 0.52, 0.56))
+	var help := _make_label("WASD/arrows paddle & steer · Space hop · C camera view · drag mouse orbit · Q/E yaw · Z/X zoom · T/F pitch · H panel · G guide · P pause", 11, Color(0.4, 0.52, 0.56))
 	help.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	outer.add_child(help)
 
@@ -273,9 +283,9 @@ func refresh_from_params() -> void:
 		_pause_button.text = "Resume" if params.paused else "Pause"
 
 
-func set_camera_mode(follow: bool) -> void:
-	if _camera_button != null:
-		_camera_button.text = "Overview" if follow else "Follow surfer"
+func set_camera_mode(mode: int) -> void:
+	for i in _camera_buttons.size():
+		_camera_buttons[i].modulate = Color(1.3, 1.3, 1.3) if i == mode else Color(0.8, 0.85, 0.9)
 
 
 func set_status(text: String) -> void:

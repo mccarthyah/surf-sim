@@ -51,13 +51,14 @@ var _terrain_rebuild_at: float = -1.0
 var _guide_timer: float = 0.0
 var _status_timer: float = 0.0
 
-var _cam_follow: bool = false
+var _cam_mode: int = 0 ## 0 overview, 1 follow/chase, 2 side profile
 var _cam_yaw: float = 0.0
 var _cam_pitch: float = 0.42
 var _cam_dist: float = 72.0
 var _cam_target_smooth := Vector3(0, 1, -20)
 var _cam_snap: bool = true
 var _orbit_dragging: bool = false
+var _orbit_btns: int = 0
 var _prev_space: bool = false
 
 
@@ -95,7 +96,7 @@ func _ready() -> void:
 	panel.set_script(load(UI_PANEL_SCRIPT))
 	add_child(panel)
 	panel.connect("seed_changed", _randomize_seed)
-	panel.connect("camera_toggle_requested", _toggle_camera)
+	panel.connect("camera_mode_requested", _set_camera_mode)
 	panel.call("setup", params)
 	_build_title_badge()
 
@@ -133,7 +134,7 @@ func _build_title_badge() -> void:
 	title.add_theme_color_override("font_color", Color.WHITE)
 	vb.add_child(title)
 	var sub := Label.new()
-	sub.text = "WASD paddle · Space hop · drag right-mouse to orbit"
+	sub.text = "WASD paddle · Space hop · drag mouse / Q E orbit · C camera · wheel zoom"
 	sub.add_theme_font_size_override("font_size", 11)
 	sub.add_theme_color_override("font_color", Color(0.78, 0.92, 0.97))
 	vb.add_child(sub)
@@ -782,6 +783,7 @@ func _process(delta: float) -> void:
 	elif not params.show_guides and _guide_instance.visible:
 		_guide_instance.visible = false
 
+	_poll_camera_keys(delta)
 	_update_camera(delta)
 
 	_status_timer += delta
@@ -823,7 +825,7 @@ func _read_move_input() -> Vector2:
 func _status_text() -> String:
 	var hgt := spectrum.height_at(surfer.pos.x, surfer.pos.z, sim_time)
 	var prefix := "PAUSED · " if params.paused else ""
-	var cam := "Follow cam" if _cam_follow else "Overview cam"
+	var cam: String = ["Overview cam", "Follow cam", "Side cam"][_cam_mode]
 	return "%s%s · %.0f km/h · face %.1f m\nHs %.1f m · Tp %.1f s · L %.0f m · gamma %.2f · break %.0f m out · %s" % [
 		prefix, surfer.state_label, surfer.speed_kmh(), hgt,
 		params.wave_height_m, params.swell_period_s, spectrum.peak_length,
@@ -855,19 +857,43 @@ func _refresh_signatures() -> void:
 	_terrain_sig = _terrain_signature()
 
 
-func _toggle_camera() -> void:
-	_cam_follow = not _cam_follow
+func _set_camera_mode(m: int) -> void:
+	_cam_mode = m
 	if panel != null:
-		panel.call("set_camera_mode", _cam_follow)
-	if _cam_follow:
-		_cam_yaw = 0.0
-		_cam_pitch = 0.30
-		_cam_dist = 9.5
-	else:
-		_cam_yaw = 0.0
-		_cam_pitch = 0.42
-		_cam_dist = 72.0
+		panel.call("set_camera_mode", m)
+	match m:
+		1: # chase: behind the surfer, looking shoreward at the incoming break
+			_cam_yaw = 0.0
+			_cam_pitch = 0.30
+			_cam_dist = 9.5
+		2: # side profile: alongside the surfer so the pitching lip reads in profile
+			_cam_yaw = 1.45
+			_cam_pitch = 0.14
+			_cam_dist = 13.5
+		_: # overview of the whole break zone + beach
+			_cam_yaw = 0.0
+			_cam_pitch = 0.42
+			_cam_dist = 72.0
 	_cam_snap = true
+
+
+func _cycle_camera() -> void:
+	_set_camera_mode((_cam_mode + 1) % 3)
+
+
+func _poll_camera_keys(delta: float) -> void:
+	if Input.is_physical_key_pressed(KEY_Q):
+		_cam_yaw += 1.7 * delta
+	if Input.is_physical_key_pressed(KEY_E):
+		_cam_yaw -= 1.7 * delta
+	if Input.is_physical_key_pressed(KEY_T):
+		_cam_pitch = clampf(_cam_pitch + 0.9 * delta, 0.08, 1.35)
+	if Input.is_physical_key_pressed(KEY_F):
+		_cam_pitch = clampf(_cam_pitch - 0.9 * delta, 0.08, 1.35)
+	if Input.is_physical_key_pressed(KEY_Z):
+		_cam_dist = clampf(_cam_dist * exp(-1.4 * delta), 6.0, 420.0)
+	if Input.is_physical_key_pressed(KEY_X):
+		_cam_dist = clampf(_cam_dist * exp(1.4 * delta), 6.0, 420.0)
 
 
 func _randomize_seed() -> void:
@@ -884,8 +910,12 @@ func _randomize_seed() -> void:
 func _unhandled_input(event: InputEvent) -> void:
 	if event is InputEventMouseButton:
 		var mb := event as InputEventMouseButton
-		if mb.button_index == MOUSE_BUTTON_RIGHT:
-			_orbit_dragging = mb.pressed
+		if mb.button_index == MOUSE_BUTTON_LEFT or mb.button_index == MOUSE_BUTTON_RIGHT:
+			if mb.pressed:
+				_orbit_btns |= 1 << int(mb.button_index)
+			else:
+				_orbit_btns &= ~(1 << int(mb.button_index))
+			_orbit_dragging = _orbit_btns != 0
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_UP:
 			_cam_dist = clampf(_cam_dist * 0.9, 8.0, 420.0)
 		elif mb.pressed and mb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
@@ -899,7 +929,7 @@ func _unhandled_input(event: InputEvent) -> void:
 		if k.pressed and not k.echo:
 			match k.keycode:
 				KEY_C:
-					_toggle_camera()
+					_cycle_camera()
 				KEY_H:
 					if panel != null:
 						var vis: bool = panel.call("is_panel_visible")
@@ -921,7 +951,7 @@ func _update_camera(delta: float) -> void:
 	if _camera == null:
 		return
 	var target := Vector3(0, 1, -20)
-	if _cam_follow and surfer != null:
+	if _cam_mode != 0 and surfer != null:
 		target = surfer.global_position + Vector3(0, 1.4, 0)
 	var offset := Vector3(
 		sin(_cam_yaw) * cos(_cam_pitch),

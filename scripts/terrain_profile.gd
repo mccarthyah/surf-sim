@@ -61,7 +61,7 @@ static func physics_depth_at(x: float, z: float, p: OceanParams) -> float:
 	depth += rip_depth * exp(-(dx * dx) / (2.0 * 18.0 * 18.0)) * exp(-(du * du) / (2.0 * 28.0 * 28.0))
 	# Keep the bar crest submerged: beyond 30 m offshore the bottom never
 	# shallows above ~1.15 m (no awash sand smears through the surf zone).
-	return maxf(depth, maxf(u * 0.004, lerpf(0.0, 1.15, ss(8.0, 30.0, u))))
+	return maxf(depth, maxf(u * 0.004, lerpf(0.0, 1.15, ss(6.0, 55.0, u))))
 
 
 ## Terrain surface elevation (metres vs sea level y=0). Negative = seabed.

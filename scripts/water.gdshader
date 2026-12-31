@@ -77,7 +77,7 @@ float physics_depth_at(vec2 xz) {
 	vec2 dd = vec2(xz.x - rip_x, u - 55.0);
 	depth += rip_depth * exp(-(dd.x * dd.x) / (2.0 * 18.0 * 18.0)) * exp(-(dd.y * dd.y) / (2.0 * 28.0 * 28.0));
 	depth = max(depth, u * 0.004);
-	depth = max(depth, mix(0.0, 1.15, smoothstep(8.0, 30.0, u)));
+	depth = max(depth, mix(0.0, 1.15, smoothstep(6.0, 55.0, u)));
 	return max(depth, 0.0);
 }
 
@@ -302,12 +302,13 @@ void fragment() {
 	float break_foam = smoothstep(0.95, 1.35, v_break_index) * (0.30 + 0.70 * foam_noise) * u_foam_intensity;
 	float whitewash = (1.0 - smoothstep(u_break_depth * 0.3, u_break_depth * 0.62, v_depth))
 		* smoothstep(0.52, 0.80, foam_noise2) * u_foam_intensity;
-	float shore_foam = (1.0 - smoothstep(0.05, 0.45, v_depth)) * smoothstep(0.45, 0.8, foam_noise2);
+	whitewash *= 0.45 + 0.55 * smoothstep(0.25, 0.75, foam_noise);
+	float shore_foam = (1.0 - smoothstep(0.05, 0.45, v_depth)) * smoothstep(0.45, 0.8, foam_noise2) * smoothstep(0.17, 0.4, v_thick);
 	// Lip impact + tube underside: compressed/folding surface under a pitch.
 	float lip_foam = smoothstep(0.4, 0.95, v_jac) * smoothstep(0.15, 0.55, v_pitch) * (0.35 + 0.65 * foam_noise) * u_foam_intensity;
 	float under_foam = smoothstep(0.05, 0.55, -nrm.y) * smoothstep(0.1, 0.5, v_pitch) * (0.3 + 0.7 * foam_noise2) * u_foam_intensity;
 	// Lace of foam right at the moving waterline (thickness -> 0 at the edge).
-	float edge_foam = (1.0 - smoothstep(0.02, 0.3, v_thick)) * smoothstep(0.0, 0.05, v_thick) * (0.45 + 0.55 * foam_noise2);
+	float edge_foam = (1.0 - smoothstep(0.02, 0.3, v_thick)) * smoothstep(0.0, 0.05, v_thick) * (0.45 + 0.55 * foam_noise2) * smoothstep(0.17, 0.38, v_thick);
 	float foam = clamp(crest_foam + break_foam + whitewash * 0.75 + shore_foam * 0.7 + lip_foam + under_foam * 0.5 + edge_foam * 0.85, 0.0, 1.0);
 	foam = smoothstep(0.34, 0.66, foam + (foam_noise - 0.5) * 0.38);
 	vec3 foam_col = mix(vec3(0.92, 0.98, 1.0), u_sun_color, 0.12) * (0.75 + 0.25 * diff);
@@ -316,10 +317,10 @@ void fragment() {
 	float alpha = mix(0.72, 0.97, smoothstep(0.0, 4.0, v_depth));
 	// Feather the sheet edge where it thins onto the sand (swash tongue).
 	float shore_fade = 1.0 - smoothstep(0.4, 1.6, v_depth);
-	alpha *= mix(1.0, smoothstep(0.015, 0.16, v_thick), shore_fade);
+	alpha *= mix(1.0, smoothstep(0.16, 0.5, v_thick), shore_fade);
 	// The glued swash skin above the runup zone is invisible (and would
 	// clip through the beach curve between sparse rows): fade it out.
-	alpha *= 1.0 - smoothstep(1.0, 1.7, wp.y - v_thick);
+	alpha *= 1.0 - smoothstep(0.7, 1.3, wp.y - v_thick);
 	alpha = max(alpha, foam * 0.96);
 
 	ALBEDO = col;
