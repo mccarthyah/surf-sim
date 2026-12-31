@@ -139,9 +139,13 @@ exporting it needs the Linux export template installed the same way
 ### GitHub Pages deployment
 
 `.github/workflows/pages.yml` builds the same Web export in GitHub Actions
-(downloads the official Godot 4.8 editor + export templates, runs the
-wave self-test as a gate, then `--export-release "Web"`) and deploys
-`build/web/` to GitHub Pages: **https://mccarthyah.github.io/surf-sim/**
+(downloads the official Godot 4.8 editor, runs the wave self-test as a
+gate, then `--export-release "Web"`) and deploys `build/web/` to GitHub
+Pages: **https://mccarthyah.github.io/surf-sim/**
+
+The no-threads web template is only ~9 MB (the file pulled from Drive),
+so it is committed at `.github/godot-templates/web_nothreads_release.zip`
+instead of downloading the full 1.35 GB export-templates pack in CI.
 
 It triggers on pushes to `main` and `arena/391f6393-surf-sim` (both are
 allow-listed in the `github-pages` environment's deployment branch

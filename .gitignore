@@ -12,6 +12,7 @@ export/
 
 # Local downloads / archives
 *.zip
+!.github/godot-templates/*.zip
 *.tpz
 *.001
 *.002
