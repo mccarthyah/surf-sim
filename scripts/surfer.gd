@@ -18,6 +18,10 @@ var wipe_timer: float = 0.0
 var ride_factor: float = 0.0 ## smoothed 0 paddling .. 1 riding
 var stroke_phase: float = 0.0
 var state_label: String = "Paddling"
+var last_h: float = 0.0 ## surface height last step (branch reference inside tubes)
+var barrel_time: float = 0.0 ## continuous seconds spent covered by the lip
+var clamp_timer: float = 0.0 ## stall-in-barrel timer before the lip clamps down
+var covered_now: bool = false
 
 var _person: Node3D
 var _arm_l: Node3D
@@ -180,8 +184,14 @@ func update_physics(dt: float, input_world: Vector2, t: float) -> void:
 func _step(dt: float, input_world: Vector2, t: float) -> void:
 	var shore := TerrainProfile.shore_z_at(pos.x, params)
 	var depth := TerrainProfile.physics_depth_at(pos.x, pos.z, params)
-	var h := spectrum.height_at(pos.x, pos.z, t)
-	var nrm := spectrum.normal_at(pos.x, pos.z, t)
+	var smp := spectrum.sample_at(pos.x, pos.z, t, last_h)
+	var h: float = smp["height"]
+	var nrm: Vector3 = smp["normal"]
+	last_h = h
+	covered_now = float(smp["covered"]) > 0.25 and float(smp["pitch_on"]) > 0.3
+	# Beached on the swash tongue: sheet thinner than the board's draft.
+	var thick := h - TerrainProfile.seabed_elevation_at(pos.x, pos.z, params)
+	var grounded := thick < 0.2 and depth < 0.05 ## 0.15 = clamp floor (dry sheet)
 	var grad := Vector2(-nrm.x / maxf(nrm.y, 0.25), -nrm.z / maxf(nrm.y, 0.25))
 	var slope_mag := grad.length()
 	var speed := vel.length()
@@ -235,11 +245,13 @@ func _step(dt: float, input_world: Vector2, t: float) -> void:
 	elif airborne:
 		base_drag = 0.05
 	vel -= vel * (base_drag + 0.012 * speed) * dt
+	if grounded and not airborne:
+		vel *= exp(-3.2 * dt)
 	if airborne:
 		vel -= vel * 0.05 * dt
 
 	# --- wipeout -----------------------------------------------------------------
-	if not airborne and break_idx > 1.32 and crest_n > 0.84 and speed < 8.0:
+	if not airborne and not covered_now and break_idx > 1.32 and crest_n > 0.84 and speed < 8.0:
 		wiped_out = true
 		wipe_timer = 2.4
 		state_label = "Wiped out!"
@@ -263,10 +275,31 @@ func _step(dt: float, input_world: Vector2, t: float) -> void:
 	if not airborne and crest_n > 0.18 and slope_mag > 0.20:
 		target_ride = clampf((slope_mag - 0.20) / 0.35, 0.0, 1.0) * clampf(speed / 9.0, 0.0, 1.0)
 	ride_factor = lerpf(ride_factor, target_ride, clampf(dt * 4.0, 0.0, 1.0))
+	# --- barrel ------------------------------------------------------------------
+	if covered_now and ride_factor > 0.25 and not airborne:
+		barrel_time += dt
+		if vel.length() > 2.2:
+			clamp_timer = 0.0
+		else:
+			clamp_timer += dt
+			if clamp_timer > 0.8:
+				wiped_out = true
+				wipe_timer = 2.4
+				barrel_time = 0.0
+				clamp_timer = 0.0
+				state_label = "Clamped by the lip!"
+				return
+	else:
+		barrel_time = 0.0
+		clamp_timer = maxf(clamp_timer - dt * 2.0, 0.0)
 	if wiped_out:
 		state_label = "Wiped out!"
 	elif airborne:
 		state_label = "Airborne!"
+	elif covered_now and ride_factor > 0.25:
+		state_label = "In the barrel  %.1f s" % barrel_time
+	elif grounded and speed < 0.8:
+		state_label = "Beached"
 	elif ride_factor > 0.45:
 		state_label = "Riding!"
 	elif h > 0.4:
@@ -277,14 +310,15 @@ func _step(dt: float, input_world: Vector2, t: float) -> void:
 
 func _clamp_to_ocean(shore: float) -> void:
 	pos.x = clampf(pos.x, -260.0, 260.0)
-	pos.z = clampf(pos.z, -340.0, shore - 0.8)
-	if pos.z >= shore - 0.85 and vel.y > 0.0:
+	pos.z = clampf(pos.z, -340.0, shore + 2.5)
+	if pos.z >= shore + 2.4 and vel.y > 0.0:
 		vel.y = 0.0
 
 
 func _refresh_visual(t: float, dt: float) -> void:
-	var h := spectrum.height_at(pos.x, pos.z, t)
-	var nrm := spectrum.normal_at(pos.x, pos.z, t)
+	var smp := spectrum.sample_at(pos.x, pos.z, t, last_h)
+	var h: float = smp["height"]
+	var nrm: Vector3 = smp["normal"]
 	var y := h + air_y
 	if wiped_out:
 		y += sin(t * 9.0) * 0.12 - 0.25

@@ -26,7 +26,8 @@ The **WAVE LAB 3D** panel (top right) drives the ocean live:
 - **Wave spectrum** — significant height Hs, peak period Tp, swell direction,
   steepness / crest sharpness, set-wave punch, wind chop.
 - **Breaking** — break depth & intensity, break shape
-  (Spilling / Plunging / Heavy — sets the breaker index γ), sandbar height.
+  (Spilling / Plunging / Heavy — sets the breaker index γ), curl/lip pitch,
+  sandbar height.
 - **Beach & sky** — offshore depth, bar position, tide, beach slope,
   time of day (sun arc + 3 lighting palettes), sim speed.
 - **Presets** — Glassy Offshore, Beginner Whitewash, Fun Beach Break,
@@ -56,17 +57,35 @@ you see can never disagree:
 - **Shape**: Gerstner horizontal displacement per component (Q from the
   steepness control) makes crests peak and troughs flatten; a slow group
   envelope modulates amplitude so **set waves** arrive in punchier sets.
+- **Curl**: as a wave shoals toward the limit γ·h, a pitching band switches
+  on — Gerstner Q is amplified and crest particles are *thrown* forward
+  (with a slight drop) in proportion to break index, break shape and the
+  Curl slider. The surface genuinely folds: the lip pitches over the face
+  and a tube opens (verified in the self-test: Heavy Barrel produces
+  ~2 m of overhead clearance). Spilling waves barely pitch; Heavy waves
+  pitch hardest. Past the limit the lip collapses into the impact foam.
 - **Breaking & foam**: where shoaled height reaches γ·depth the wave is
-  flagged breaking; the shader paints crest streaks, break foam and a
-  whitewash bore that runs up the beach, all broken up procedurally.
+  flagged breaking; the shader paints crest streaks, lip-impact foam
+  (where the folding surface compresses), dark tube interiors, break foam
+  and a whitewash bore, all broken up procedurally.
 - **Bathymetry** (`TerrainProfile`): curved shoreline, beach-face slope,
   offshore depth cap, a longshore-varying sandbar (the break zone) and a
   rip channel that deepens one path back out to sea. The same profile
   shapes the visible terrain mesh, the wave physics and the shader depth.
-- **Surfer** (`Surfer3D`): samples spectrum height/gradient/break-index on
-  the CPU. Paddles with stroke animation and directional wander, slides
-  down the face under gravity, gets carried by the surf-zone current,
-  hops, and wipes out in heavy foam.
+- **Shore interaction**: the surface is *parametric* (grid point → displaced
+  world point) in both CPU and shader, with a swash clamp — the sheet can
+  never sink below the seabed, so near shore it rides up the beach face
+  and recedes with each wave, moving the waterline; alpha feathers where
+  the sheet thins onto sand and a foam lace tracks the moving edge.
+  Terrain ripples fade out in the surf zone so the mesh shoreline exactly
+  matches the physics depth.
+- **Surfer** (`Surfer3D`): inverse-solves the parametric surface (sweep +
+  Newton snap inside folds) and stays on the branch it is riding — inside
+  a tube it rides the face under the lip ("In the barrel!" with a timer;
+  stall and the lip clamps you). Paddles with stroke animation and
+  directional wander, slides down the face under gravity, gets carried by
+  the surf-zone current, hops, wipes out in heavy foam, and can beach
+  itself on the swash tongue.
 
 ## Project layout
 
@@ -97,8 +116,9 @@ python3 -m http.server 8000 --bind 0.0.0.0 -d build/web           # serve it
 ```
 
 The `--wave-self-test` flag runs a headless pass over every preset
-(spectrum builds, break solver sane, surfer physics stable) and prints
-`WAVE3D_SELF_TEST PASS`. CI runs it as a gate before deploying.
+(spectrum builds, break solver sane, surfer physics stable, surface never
+below the seabed, curl producing real tube clearance on Heavy Barrel)
+and prints `WAVE3D_SELF_TEST PASS`. CI runs it as a gate before deploying.
 
 ## Deployment
 

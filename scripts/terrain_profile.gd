@@ -59,7 +59,9 @@ static func physics_depth_at(x: float, z: float, p: OceanParams) -> float:
 	var dx := x - rip_x
 	var du := u - 55.0
 	depth += rip_depth * exp(-(dx * dx) / (2.0 * 18.0 * 18.0)) * exp(-(du * du) / (2.0 * 28.0 * 28.0))
-	return maxf(depth, u * 0.004)
+	# Keep the bar crest submerged: beyond 30 m offshore the bottom never
+	# shallows above ~1.15 m (no awash sand smears through the surf zone).
+	return maxf(depth, maxf(u * 0.004, lerpf(0.0, 1.15, ss(8.0, 30.0, u))))
 
 
 ## Terrain surface elevation (metres vs sea level y=0). Negative = seabed.
@@ -70,7 +72,9 @@ static func elevation_at(x: float, z: float, p: OceanParams) -> float:
 	if u >= 0.0:
 		var e := -physics_depth_at(x, z, p)
 		var ripple := 0.10 * sin(x * 0.85 + z * 0.62 + ph.x) + 0.06 * sin(x * 0.23 - z * 0.41 + ph.y)
-		e += ripple * exp(-maxf(-e, 0.0) * 0.12)
+		# Fade ripples out at the waterline so the mesh shoreline exactly
+		# matches the physics depth the waves/shader use (no dry bumps).
+		e += ripple * exp(-maxf(-e, 0.0) * 0.12) * ss(0.25, 1.4, absf(e)) * ss(5.0, 8.0, absf(e))
 		return e
 	# Landward: beach face, then dune field, plus rocky headland uplift
 	# toward the along-shore edges.
@@ -87,6 +91,22 @@ static func elevation_at(x: float, z: float, p: OceanParams) -> float:
 	var dv := v - 14.0
 	e2 += head * (7.0 * exp(-(dv * dv) / (2.0 * 32.0 * 32.0)) + 3.0 * ss(10.0, 60.0, v))
 	return e2
+
+
+## Physics-exact seabed elevation (no ripples/dune noise): -depth seaward
+## of the waterline, beach-face rise landward. Shared by the wave model's
+## swash clamp (CPU + shader) so the water sheet never sinks below sand
+## and the waterline runs up/down the beach with the waves.
+static func seabed_elevation_at(x: float, z: float, p: OceanParams) -> float:
+	var shore := shore_z_at(x, p)
+	var u := shore - z
+	if u >= 0.0:
+		return -physics_depth_at(x, z, p)
+	var v := -u
+	var face_rate := lerpf(0.055, 0.16, p.beach_slope)
+	if v < 22.0:
+		return face_rate * v
+	return face_rate * 22.0 + lerpf(2.0, 6.5, p.beach_slope) * ss(22.0, 80.0, v)
 
 
 static func normal_at(x: float, z: float, p: OceanParams, eps: float = 2.0) -> Vector3:

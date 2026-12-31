@@ -22,6 +22,7 @@ var set_punch: float = 1.35 ## wave-group envelope makes some waves bigger
 # -- breaking & bathymetry ------------------------------------------------------
 var break_intensity: float = 0.65 ## foam amount + rip-channel strength
 var break_shape: int = BREAK_PLUNGING ## sets breaker index gamma
+var curl_pitch: float = 1.0 ## lip-pitch multiplier (0 = no curl, 1.6 = very hollow)
 var bar_position_m: float = 78.0 ## how far offshore the sandbar sits
 var sandbar_height: float = 1.3 ## how much the bar shallows the bottom
 var deep_depth_m: float = 18.0 ## effective offshore depth cap (physics)
@@ -59,6 +60,30 @@ func gamma() -> float:
 		BREAK_HEAVY:
 			base = 1.02
 	return clampf(base * (0.82 + 0.36 * break_intensity), 0.3, 1.25)
+
+
+## Lip-pitch gains for the curling breaker. Spilling waves just steepen
+## and spill foam; plunging waves pitch the lip forward into a tube;
+## heavy waves pitch harder and throw further. Scaled by the curl knob,
+## break intensity and steepness.
+func pitch_gain() -> float:
+	var base := 2.2
+	match break_shape:
+		BREAK_PLUNGING:
+			base = 11.0
+		BREAK_HEAVY:
+			base = 13.0
+	return base * curl_pitch * (0.55 + 0.45 * break_intensity)
+
+
+func throw_gain() -> float:
+	var base := 1.1
+	match break_shape:
+		BREAK_PLUNGING:
+			base = 6.4
+		BREAK_HEAVY:
+			base = 7.5
+	return base * curl_pitch * (0.7 + 0.3 * steepness_t())
 
 
 func steepness_t() -> float:
@@ -108,37 +133,37 @@ static func presets() -> Dictionary:
 		"Glassy Offshore": {
 			"wave_height_m": 1.1, "swell_period_s": 11.0, "wave_direction_deg": -8.0,
 			"steepness": 0.75, "set_punch": 1.15, "wind": -0.75, "break_intensity": 0.3,
-			"break_shape": BREAK_SPILLING, "bar_position_m": 95.0, "sandbar_height": 1.0,
+			"break_shape": BREAK_SPILLING, "curl_pitch": 0.5, "bar_position_m": 95.0, "sandbar_height": 1.0,
 			"deep_depth_m": 22.0, "tide": 0.0, "beach_slope": 0.45, "sun_time": 0.12,
 		},
 		"Beginner Whitewash": {
 			"wave_height_m": 0.9, "swell_period_s": 6.0, "wave_direction_deg": 4.0,
 			"steepness": 0.7, "set_punch": 1.1, "wind": 0.15, "break_intensity": 0.55,
-			"break_shape": BREAK_SPILLING, "bar_position_m": 55.0, "sandbar_height": 1.6,
+			"break_shape": BREAK_SPILLING, "curl_pitch": 0.35, "bar_position_m": 55.0, "sandbar_height": 1.6,
 			"deep_depth_m": 10.0, "tide": 0.35, "beach_slope": 0.3, "sun_time": 0.4,
 		},
 		"Fun Beach Break": {
 			"wave_height_m": 1.9, "swell_period_s": 8.5, "wave_direction_deg": 0.0,
 			"steepness": 1.0, "set_punch": 1.35, "wind": -0.25, "break_intensity": 0.65,
-			"break_shape": BREAK_PLUNGING, "bar_position_m": 78.0, "sandbar_height": 1.3,
+			"break_shape": BREAK_PLUNGING, "curl_pitch": 1.25, "bar_position_m": 78.0, "sandbar_height": 1.3,
 			"deep_depth_m": 18.0, "tide": 0.1, "beach_slope": 0.5, "sun_time": 0.35,
 		},
 		"Heavy Barrel": {
 			"wave_height_m": 3.2, "swell_period_s": 11.0, "wave_direction_deg": -5.0,
 			"steepness": 1.3, "set_punch": 1.2, "wind": -0.5, "break_intensity": 0.95,
-			"break_shape": BREAK_HEAVY, "bar_position_m": 62.0, "sandbar_height": 2.0,
+			"break_shape": BREAK_HEAVY, "curl_pitch": 1.3, "bar_position_m": 62.0, "sandbar_height": 2.0,
 			"deep_depth_m": 26.0, "tide": -0.1, "beach_slope": 0.68, "sun_time": 0.55,
 		},
 		"Storm Surge": {
 			"wave_height_m": 4.5, "swell_period_s": 13.0, "wave_direction_deg": 10.0,
 			"steepness": 1.2, "set_punch": 1.45, "wind": 0.85, "break_intensity": 0.9,
-			"break_shape": BREAK_HEAVY, "bar_position_m": 85.0, "sandbar_height": 2.2,
+			"break_shape": BREAK_HEAVY, "curl_pitch": 1.1, "bar_position_m": 85.0, "sandbar_height": 2.2,
 			"deep_depth_m": 14.0, "tide": 0.7, "beach_slope": 0.85, "sun_time": 0.92,
 		},
 		"Sunset Session": {
 			"wave_height_m": 1.6, "swell_period_s": 9.5, "wave_direction_deg": -12.0,
 			"steepness": 0.95, "set_punch": 1.3, "wind": -0.35, "break_intensity": 0.55,
-			"break_shape": BREAK_PLUNGING, "bar_position_m": 70.0, "sandbar_height": 1.1,
+			"break_shape": BREAK_PLUNGING, "curl_pitch": 1.0, "bar_position_m": 70.0, "sandbar_height": 1.1,
 			"deep_depth_m": 18.0, "tide": 0.45, "beach_slope": 0.45, "sun_time": 0.97,
 		},
 	}

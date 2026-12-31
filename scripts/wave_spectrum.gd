@@ -39,6 +39,7 @@ var amps := PackedFloat32Array()
 var omegas := PackedFloat32Array()
 var phases := PackedFloat32Array()
 var qs := PackedFloat32Array()
+var pitch_ws := PackedFloat32Array() ## per-component lip-pitch weight (misc.w in shader)
 
 var hs: float = 1.9
 var peak_period: float = 8.5
@@ -135,7 +136,11 @@ func build(p: OceanParams) -> void:
 	omegas = PackedFloat32Array()
 	phases = PackedFloat32Array()
 	qs = PackedFloat32Array()
+	pitch_ws = PackedFloat32Array()
 	var gerstner_steep := lerpf(0.35, 1.05, p.steepness_t())
+	var max_main_amp := 0.001
+	for a in main_amps:
+		max_main_amp = maxf(max_main_amp, a)
 	for i in count:
 		var d: Vector2 = dirs[i]
 		var a_i := all_amps[i]
@@ -148,6 +153,8 @@ func build(p: OceanParams) -> void:
 		phases.append(c_ph[i])
 		# GPU-Gems style: Q = steep / (k * A * N) per component.
 		qs.append(gerstner_steep / maxf(k_i * a_i * float(count), 0.000001))
+		# Pitch weight: big swell components carry the lip; chop barely pitches.
+		pitch_ws.append((a_i / max_main_amp) * (1.0 if i < N_MAIN else 0.15))
 
 	# Wave-group envelope for set waves.
 	_group_kvec = main_dir * (peak_k * 0.45)
@@ -227,13 +234,16 @@ func group_env_at(warped_pos: Vector2, t: float) -> float:
 	return clampf(1.0 + group_strength() * (e * e - 0.38), 0.5, 1.7)
 
 
-## World-space surface height at (x, z, t) — identical math to the shader.
-func height_at(x: float, z: float, t: float) -> float:
-	if count == 0:
-		return 0.0
-	for i in count:
-		if is_nan(dir_x[i]) or is_nan(amps[i]):
-			return 0.0
+## -- Parametric surface ---------------------------------------------------
+## The drawn surface is parametric: grid point (px, pz) maps to world
+## P(px, pz) via Gerstner displacement + lip pitch/throw + swash clamp.
+## Once a wave pitches, the surface folds (a tube), so a heightfield query
+## is meaningless inside the barrel: height_at() inverse-solves the
+## parametric map and picks the branch nearest a reference height (the
+## surfer passes its current height, so it stays on the face it is riding
+## even with lip overhead). All formulas mirror water.gdshader.
+
+func _scalars_at(x: float, z: float, t: float) -> Dictionary:
 	var shore := TerrainProfile.shore_z_at(x, params)
 	var u := shore - z
 	var depth := TerrainProfile.physics_depth_at(x, z, params)
@@ -243,24 +253,200 @@ func height_at(x: float, z: float, t: float) -> float:
 	var env := group_env_at(wpos, t)
 	var hs_loc := hs * shoal * env
 	var limit := _limit_scale(depth, hs_loc)
+	var sat := 1.0 - TerrainProfile.ss(0.65, 1.25, params.gamma() * maxf(depth, 0.3) / maxf(hs_loc, 0.01))
+	var b := 0.0
+	if depth > 0.05:
+		b = hs_loc / (params.gamma() * maxf(depth, 0.35))
+	# Lip pitch lives in a band around the breaking limit: it winds up as
+	# the wave approaches gamma*h, then collapses into foam past ~1.4.
+	var pitch_on := TerrainProfile.ss(0.55, 0.95, b) * (1.0 - 0.75 * TerrainProfile.ss(1.3, 1.9, b))
+	pitch_on *= TerrainProfile.ss(1.2, 2.6, depth)
+	return {
+		"depth": depth, "shoal": shoal, "warp_u": warp_u, "wpos": wpos,
+		"env": env, "hs_loc": hs_loc, "limit": limit, "sat": sat,
+		"b": b, "pitch_on": pitch_on, "shore": shore, "u": u,
+	}
+
+
+func _surface_point(px: float, pz: float, t: float, sc: Dictionary) -> Vector3:
+	if count == 0:
+		return Vector3(px, 0.0, pz)
+	if sc.is_empty():
+		sc = _scalars_at(px, pz, t)
+	var wpos: Vector2 = sc["wpos"]
+	var pitch_on: float = sc["pitch_on"]
+	var q_gain := params.pitch_gain()
+	var t_gain := params.throw_gain()
 	var h_sum := 0.0
+	var drop_sum := 0.0
+	var horiz := Vector2.ZERO
 	for i in count:
 		var phase := ks[i] * (dir_x[i] * wpos.x + dir_z[i] * wpos.y) - omegas[i] * t + phases[i]
-		h_sum += amps[i] * sin(phase)
-	var h := h_sum * shoal * limit * env
+		var sn := sin(phase)
+		var cs := cos(phase)
+		var a := amps[i]
+		h_sum += a * sn
+		var pw: float = pitch_ws[i] if i < pitch_ws.size() else 0.0
+		# Q amplification near the limit: the crest leans forward over the
+		# face (Gerstner pitching). Big components pitch most.
+		var q_eff := qs[i] * (1.0 + q_gain * pitch_on * pw)
+		horiz += Vector2(dir_x[i], dir_z[i]) * (q_eff * a * cs)
+		# Crest throw: pitched crest particles are shoved forward (their
+		# propagation direction) and a little down — the lip aims at the
+		# trough ahead of the face, opening the tube.
+		var crest := maxf(sn, 0.0)
+		crest = crest * crest * crest
+		horiz += Vector2(dir_x[i], dir_z[i]) * (a * t_gain * pitch_on * pw * crest)
+		drop_sum += a * pw * crest * maxf(sn, 0.0)
+	var total_scale: float = float(sc["shoal"]) * float(sc["limit"]) * float(sc["env"])
+	var h := h_sum * total_scale
+	var depth: float = sc["depth"]
 	var shallow_t := 1.0 - TerrainProfile.ss(2.0, 14.0, depth)
 	var stokes := stokes_base() * (0.35 + 0.65 * shallow_t)
-	h += stokes * h * absf(h) / maxf(hs_loc, 0.05)
-	return h
+	h += stokes * h * absf(h) / maxf(float(sc["hs_loc"]), 0.05)
+	h -= drop_sum * pitch_on * t_gain * 0.32 * total_scale
+	var sat: float = sc["sat"]
+	horiz *= total_scale * (1.0 - 0.65 * sat)
+	# Horizontal motion dies out at the waterline (the sheet roots to sand).
+	horiz *= 0.15 + 0.85 * TerrainProfile.ss(0.0, 3.0, depth)
+	var wx := px + horiz.x
+	var wz := pz + horiz.y
+	# Swash clamp: the sheet can never sink below the seabed. Near shore it
+	# rides up the beach face and recedes — the waterline moves with the waves.
+	var bed := TerrainProfile.seabed_elevation_at(wx, wz, params)
+	var wy := maxf(h, bed + 0.15)
+	return Vector3(wx, wy, wz)
+
+
+## Raw parametric surface point for param-grid coords (px, pz). Mirrors the
+## shader's displaced vertex; used by the inverse solves and self-test.
+func surface_point_raw(px: float, pz: float, t: float) -> Vector3:
+	return _surface_point(px, pz, t, {})
+
+
+func _snap_param(p: Vector2, target: Vector2, t: float) -> Array:
+	## Newton-solve param p so the displaced point lands on target (xz).
+	## Returns [point, param, ok]. Needed inside folds where fixed-point
+	## iteration diverges; the numeric 2x2 Jacobian handles the fold.
+	var pt := _surface_point(p.x, p.y, t, {})
+	for it in 3:
+		var delta := target - Vector2(pt.x, pt.z)
+		if delta.length() < 0.01:
+			break
+		var e := 0.35
+		var px1 := _surface_point(p.x + e, p.y, t, {})
+		var px0 := _surface_point(p.x - e, p.y, t, {})
+		var pz1 := _surface_point(p.x, p.y + e, t, {})
+		var pz0 := _surface_point(p.x, p.y - e, t, {})
+		var j00 := (px1.x - px0.x) / (2.0 * e)
+		var j01 := (pz1.x - pz0.x) / (2.0 * e)
+		var j10 := (px1.z - px0.z) / (2.0 * e)
+		var j11 := (pz1.z - pz0.z) / (2.0 * e)
+		var det := j00 * j11 - j01 * j10
+		if absf(det) < 0.02:
+			break
+		var step := Vector2((j11 * delta.x - j01 * delta.y) / det, (-j10 * delta.x + j00 * delta.y) / det)
+		if step.length() > 3.0:
+			step = step.normalized() * 3.0
+		p += step
+		pt = _surface_point(p.x, p.y, t, {})
+	return [pt, p, Vector2(pt.x, pt.z).distance_to(target) <= 0.3]
+
+
+func _solve_branches(x: float, z: float, t: float) -> Array:
+	var out: Array = []
+	if count == 0:
+		return out
+	var sc0 := _scalars_at(x, z, t)
+	var target := Vector2(x, z)
+	if float(sc0["pitch_on"]) <= 0.25:
+		# Open water: the map is a contraction, plain fixed-point converges.
+		var p := target
+		var pt := Vector3.ZERO
+		for it in 4:
+			pt = _surface_point(p.x, p.y, t, {})
+			var delta := target - Vector2(pt.x, pt.z)
+			p += delta
+			if delta.length() < 0.01:
+				break
+		pt = _surface_point(p.x, p.y, t, {})
+		if Vector2(pt.x, pt.z).distance_to(target) <= 0.2:
+			out.append({"pt": pt, "param": p})
+		return out
+	# Pitching zone: the surface folds. Sweep the parametric line through
+	# the target along propagation, then Newton-snap each candidate that
+	# passes near it and collect the distinct branches.
+	var w := peak_length * 0.13
+	var steps := 21
+	var cand: Array = []
+	for si in steps:
+		var sd := lerpf(-w, w, float(si) / float(steps - 1))
+		var p0 := target + main_dir * sd
+		var pt0 := _surface_point(p0.x, p0.y, t, {})
+		if Vector2(pt0.x, pt0.z).distance_to(target) <= 2.2:
+			cand.append(p0)
+	for p0 in cand:
+		var res := _snap_param(p0, target, t)
+		if not res[2]:
+			continue
+		var pt: Vector3 = res[0]
+		var dup := false
+		for b in out:
+			if absf((b["pt"] as Vector3).y - pt.y) < 0.25:
+				dup = true
+				break
+		if not dup:
+			out.append({"pt": pt, "param": res[1]})
+	return out
+
+func _pick_branch(branches: Array, ref_y: float) -> Dictionary:
+	var best: Dictionary = {}
+	if is_inf(ref_y):
+		if ref_y > 0.0:
+			var best_y := -INF
+			for b in branches:
+				var pt: Vector3 = b["pt"]
+				if pt.y > best_y:
+					best_y = pt.y
+					best = b
+		else:
+			var low_y := INF
+			for b in branches:
+				var pt2: Vector3 = b["pt"]
+				if pt2.y < low_y:
+					low_y = pt2.y
+					best = b
+		return best
+	var best_d := INF
+	for b in branches:
+		var pt3: Vector3 = b["pt"]
+		var d := absf(pt3.y - ref_y)
+		if d < best_d:
+			best_d = d
+			best = b
+	return best
+
+## World-space surface height at (x, z, t) — identical math to the shader.
+## Inverse-solves the parametric surface; pass ref_y (e.g. the surfer's
+## current riding height) to stay on one branch inside a curling tube.
+## Default ref_y picks the highest branch (crest/lip top).
+func height_at(x: float, z: float, t: float, ref_y: float = INF) -> float:
+	if count == 0:
+		return 0.0
+	for i in count:
+		if is_nan(dir_x[i]) or is_nan(amps[i]):
+			return 0.0
+	var branches := _solve_branches(x, z, t)
+	if branches.is_empty():
+		return _surface_point(x, z, t, {}).y
+	var chosen := _pick_branch(branches, ref_y)
+	return (chosen["pt"] as Vector3).y
 
 
 ## Crest-normalised height 0..1 (trough..crest) for foam/gameplay logic.
 func crest_norm_at(x: float, z: float, t: float) -> float:
-	var depth := TerrainProfile.physics_depth_at(x, z, params)
-	var shore := TerrainProfile.shore_z_at(x, params)
-	var warp_u := warp_offshore(shore - z, x) if z < shore else 0.0
-	var env := group_env_at(Vector2(x, shore - warp_u), t)
-	var hs_loc := hs * shoal_factor(depth) * env
+	var sc := _scalars_at(x, z, t)
+	var hs_loc: float = sc["hs_loc"]
 	return clampf(height_at(x, z, t) / maxf(hs_loc, 0.01) * 0.5 + 0.5, 0.0, 1.0)
 
 
@@ -276,11 +462,68 @@ func break_index_at(x: float, z: float, t: float) -> float:
 	return hs_loc / (params.gamma() * maxf(depth, 0.35))
 
 
-func normal_at(x: float, z: float, t: float, eps: float = 0.75) -> Vector3:
-	var gx := (height_at(x + eps, z, t) - height_at(x - eps, z, t)) / (2.0 * eps)
-	var gz := (height_at(x, z + eps, t) - height_at(x, z - eps, t)) / (2.0 * eps)
-	return Vector3(-gx, 1.0, -gz).normalized()
+## One-shot surface query: height + normal + pitch + overhead/covered at a
+## world point, branch chosen nearest ref_y. The surfer calls this once per
+## physics substep instead of solving the surface three separate times.
+func sample_at(x: float, z: float, t: float, ref_y: float = INF) -> Dictionary:
+	var sc := _scalars_at(x, z, t)
+	var out := {
+		"height": 0.0, "normal": Vector3.UP, "pitch_on": float(sc["pitch_on"]),
+		"overhead": 0.0, "covered": 0.0, "depth": float(sc["depth"]),
+	}
+	if count == 0:
+		return out
+	var branches := _solve_branches(x, z, t)
+	if branches.is_empty():
+		out["height"] = _surface_point(x, z, t, {}).y
+		return out
+	var chosen := _pick_branch(branches, ref_y)
+	var cpt: Vector3 = chosen["pt"]
+	var param: Vector2 = chosen["param"]
+	out["height"] = cpt.y
+	var sc2 := _scalars_at(param.x, param.y, t)
+	var e := 0.5
+	var px1 := _surface_point(param.x + e, param.y, t, sc2)
+	var px0 := _surface_point(param.x - e, param.y, t, sc2)
+	var pz1 := _surface_point(param.x, param.y + e, t, sc2)
+	var pz0 := _surface_point(param.x, param.y - e, t, sc2)
+	var ddx := (px1 - px0) / (2.0 * e)
+	var ddz := (pz1 - pz0) / (2.0 * e)
+	var cr := ddz.cross(ddx)
+	var cl := cr.length()
+	if cl >= 0.00001 and not is_nan(cl):
+		out["normal"] = cr / cl
+	var overhead := 0.0
+	for b in branches:
+		var by := (b["pt"] as Vector3).y
+		if by > cpt.y + 0.05:
+			overhead = maxf(overhead, by - cpt.y)
+	out["overhead"] = overhead
+	out["covered"] = clampf((overhead - 0.7) / 1.2, 0.0, 1.0)
+	return out
 
+
+## Parametric surface normal at a world point (branch chosen by ref_y).
+func normal_at(x: float, z: float, t: float, ref_y: float = INF) -> Vector3:
+	return sample_at(x, z, t, ref_y)["normal"]
+
+
+func pitch_on_at(x: float, z: float, t: float) -> float:
+	return float(_scalars_at(x, z, t)["pitch_on"])
+
+
+## (pitch_on, overhead_clearance_m, covered_01) at a world point.
+## Overhead clearance = how far the highest surface branch sits above the
+## branch at ref_y — large values with pitch mean the point is under the
+## lip, inside the tube. Default ref_y=-INF measures from the lowest
+## branch (face base); the surfer passes its riding height.
+func curl_at(x: float, z: float, t: float, ref_y: float = -INF) -> Vector3:
+	var smp := sample_at(x, z, t, ref_y)
+	return Vector3(float(smp["pitch_on"]), float(smp["overhead"]), float(smp["covered"]))
+
+## Water thickness above the seabed (<= ~0 at the moving waterline / dry sand).
+func thickness_at(x: float, z: float, t: float, ref_y: float = INF) -> float:
+	return height_at(x, z, t, ref_y) - TerrainProfile.seabed_elevation_at(x, z, params)
 
 ## First depth-limit crossing walking in from deep water at along-shore x.
 func _solve_break_at(x: float) -> void:
@@ -327,7 +570,7 @@ func apply_to_material(mat: ShaderMaterial, sun_dir: Vector3, sun_color: Color, 
 	var misc := PackedVector4Array()
 	for i in count:
 		waves.append(Vector4(dir_x[i], dir_z[i], ks[i], amps[i]))
-		misc.append(Vector4(omegas[i], phases[i], qs[i], 0.0))
+		misc.append(Vector4(omegas[i], phases[i], qs[i], pitch_ws[i] if i < pitch_ws.size() else 0.0))
 	while waves.size() < MAX_WAVES:
 		waves.append(Vector4.ZERO)
 		misc.append(Vector4.ZERO)
@@ -339,6 +582,7 @@ func apply_to_material(mat: ShaderMaterial, sun_dir: Vector3, sun_color: Color, 
 	mat.set_shader_parameter("u_peak_omega", peak_omega)
 	mat.set_shader_parameter("u_gamma", params.gamma())
 	mat.set_shader_parameter("u_stokes_base", stokes_base())
+	mat.set_shader_parameter("u_pitch", Vector3(params.pitch_gain(), params.throw_gain() * 0.32, params.throw_gain()))
 	mat.set_shader_parameter("u_foam_intensity", params.break_intensity)
 	mat.set_shader_parameter("u_group", Vector4(_group_kvec.x, _group_kvec.y, _group_omega, _group_phase))
 	mat.set_shader_parameter("u_group_strength", group_strength())

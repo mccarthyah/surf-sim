@@ -287,15 +287,22 @@ func _grid_indices(nx: int, nz: int) -> PackedInt32Array:
 
 func _build_ocean() -> void:
 	var nx := 190
-	var nz := 150
 	var x0 := -420.0
 	var x1 := 420.0
-	var z0 := -420.0
-	var z1 := 70.0
+	# Non-uniform rows: fine (1.25 m) through the break zone so a pitching
+	# lip/fold actually resolves, coarse offshore and up the beach.
+	var row_z := PackedFloat32Array()
+	for i in 50:
+		row_z.append(lerpf(-420.0, -160.0, float(i) / 50.0))
+	for i in 140:
+		row_z.append(lerpf(-160.0, 35.0, float(i) / 140.0))
+	for i in 21:
+		row_z.append(lerpf(35.0, 70.0, float(i) / 20.0))
+	var nz := row_z.size() - 1
 	var verts := PackedVector3Array()
 	var normals := PackedVector3Array()
 	for iz in range(nz + 1):
-		var z := lerpf(z0, z1, float(iz) / float(nz))
+		var z := row_z[iz]
 		for ix in range(nx + 1):
 			var x := lerpf(x0, x1, float(ix) / float(nx))
 			verts.append(Vector3(x, 0, z))
@@ -368,8 +375,8 @@ func _build_terrain() -> void:
 			var patch := clampf(0.5 + 0.5 * sin(x * 0.11 + ph.x) * sin(z * 0.09 + ph.y) + 0.25 * sin(x * 0.03 - z * 0.05), 0.0, 1.0)
 			var col: Color
 			if e < -0.35:
-				col = wet.lerp(sand, clampf((e + 6.0) / 6.0, 0.0, 1.0))
-				col = col.lerp(shallow_tint.darkened(0.25), clampf(-e / 14.0, 0.0, 0.65))
+				col = wet.lerp(sand, clampf((e + 1.2) / 1.2, 0.0, 1.0))
+				col = col.lerp(shallow_tint.darkened(0.45), clampf(-e / 5.0, 0.0, 0.8))
 			elif e < 0.28:
 				col = wet
 			elif e < 2.4:
@@ -398,6 +405,9 @@ func _build_terrain() -> void:
 		_terrain_material.metallic = 0.0
 		_terrain_instance = MeshInstance3D.new()
 		_terrain_instance.material_override = _terrain_material
+		# Terrain receives (palm/prop shadows) but must not cast: its huge
+		# triangles self-shadow into acne bands across the beach face.
+		_terrain_instance.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		add_child(_terrain_instance)
 	_terrain_instance.mesh = mesh
 
@@ -936,6 +946,7 @@ func _update_camera(delta: float) -> void:
 # Self-test (headless): godot --headless --path . -- --wave-self-test
 # ---------------------------------------------------------------------------
 
+
 func _run_self_test() -> int:
 	var ok := true
 	for preset_name in OceanParams.preset_names():
@@ -959,6 +970,53 @@ func _run_self_test() -> int:
 			ok = false
 			print("WAVE3D_SELF_TEST preset '", preset_name, "' non-finite heights")
 			continue
+		# --- curl + shoreline diagnostics -----------------------------------
+		var shore0 := TerrainProfile.shore_z_at(0.0, p)
+		var pitch_max := 0.0
+		var overhang_pts := 0
+		var covered_pts := 0
+		var max_sep := 0.0
+		var below_bed := 0
+		var runup := 0.0
+		for tt in [0.7, 2.6]:
+			var gx := -24.0
+			while gx <= 24.0:
+				var gz := shore0 - spec.break_u - 30.0
+				var gz_end := shore0 + 20.0
+				while gz <= gz_end:
+					var hh := spec.height_at(gx, gz, tt)
+					var bed := TerrainProfile.seabed_elevation_at(gx, gz, p)
+					if hh < bed - 0.03:
+						below_bed += 1
+					if hh - bed > 0.4:
+						runup = maxf(runup, gz - shore0)
+					var cc := spec.curl_at(gx, gz, tt)
+					pitch_max = maxf(pitch_max, cc.x)
+					if cc.z > 0.25:
+						covered_pts += 1
+					var e := 0.6
+					var pa := spec.surface_point_raw(gx - e, gz, tt)
+					var pb := spec.surface_point_raw(gx + e, gz, tt)
+					var pc := spec.surface_point_raw(gx, gz - e, tt)
+					var pd := spec.surface_point_raw(gx, gz + e, tt)
+					if (pd - pc).cross(pb - pa).y < 0.0:
+						overhang_pts += 1
+						var pc0 := spec.surface_point_raw(gx, gz, tt)
+						var cc2 := spec.curl_at(pc0.x, pc0.z, tt)
+						max_sep = maxf(max_sep, cc2.y)
+						if cc2.z > 0.25:
+							covered_pts += 1
+					gz += 1.5
+				gx += 8.0
+		print("WAVE3D preset '", preset_name, "' curl pitch_max=", snappedf(pitch_max, 0.01),
+			" overhang=", overhang_pts, " covered=", covered_pts,
+			" max_sep=", snappedf(max_sep, 2), " runup_m=", snappedf(runup, 1), " below_bed=", below_bed)
+		if below_bed > 0:
+			ok = false
+			print("WAVE3D_SELF_TEST preset '", preset_name, "' surface sank below seabed")
+		if String(preset_name) == "Heavy Barrel" and covered_pts == 0:
+			ok = false
+			print("WAVE3D_SELF_TEST Heavy Barrel produced no covered (tube) points")
 		var s := Surfer3D.new()
 		s.setup(p, spec, Vector3(0, 0, -90))
 		var start := s.pos

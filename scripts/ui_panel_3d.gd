@@ -159,6 +159,7 @@ func setup(p: OceanParams) -> void:
 	_shape_option.item_selected.connect(func(idx: int) -> void: params.break_shape = idx)
 	shape_row.add_child(_shape_option)
 	_add_slider(body, "break_intensity", "Break intensity (foam)", 0.0, 1.0, 0.01)
+	_add_slider(body, "curl_pitch", "Curl / lip pitch", 0.0, 1.6, 0.01)
 	_add_slider(body, "bar_position_m", "Sandbar position offshore", 25.0, 150.0, 1.0)
 	_add_slider(body, "sandbar_height", "Sandbar height", 0.0, 2.5, 0.05)
 	_add_slider(body, "deep_depth_m", "Offshore depth", 6.0, 40.0, 0.5)
