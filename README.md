@@ -136,6 +136,18 @@ modern browser without COOP/COEP headers. The Linux preset is included;
 exporting it needs the Linux export template installed the same way
 (from the full 4.8 templates package).
 
+### GitHub Pages deployment
+
+`.github/workflows/pages.yml` builds the same Web export in GitHub Actions
+(downloads the official Godot 4.8 editor + export templates, runs the
+wave self-test as a gate, then `--export-release "Web"`) and deploys
+`build/web/` to GitHub Pages: **https://mccarthyah.github.io/surf-sim/**
+
+It triggers on pushes to `main` and `arena/391f6393-surf-sim` (both are
+allow-listed in the `github-pages` environment's deployment branch
+policy), or manually via *Actions → Deploy web export to Pages → Run
+workflow*. Pages source must remain set to **GitHub Actions**.
+
 ## Verification (this milestone)
 
 - `Godot_v4.8-stable_linux.x86_64 --version` → `4.8.stable.official.6b1d9928d`
