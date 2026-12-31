@@ -10,7 +10,7 @@ extends RefCounted
 ##
 ## Near shore the SAME formulas are evaluated in the water shader and
 ## here, so the CPU surface matches the rendered surface:
-##   * phase warp   — integrate c_local/c_deep along the shore-normal so
+##   * phase warp   — integrate c_deep/c_local along the shore-normal so
 ##                    wavelengths compress as waves slow in shallow water
 ##   * shoaling     — Green's-law style amplification sqrt(cg_deep/cg)
 ##   * depth limit  — heights saturate at gamma*h (the breaking criterion)
@@ -51,14 +51,22 @@ var main_dir := Vector2(0, 1)
 var break_u: float = 60.0 ## offshore distance where Hs first hits gamma*h
 var break_depth: float = 3.0
 
+# One static map covers the rendered bay. Beyond 240 m the seabed
+# has reached the offshore depth, so the phase extends linearly.
+const COLS := 85
+const ROWS := 161
+const DX := 10.0
+const DU := 1.5
+const MAX_U := (ROWS - 1) * DU
+var _propagation: Image
+var _propagation_texture: ImageTexture
+var _propagation_key: Array = []
+var _offshore_rate := 1.0
+var displacement_limit := 1.0
+
 var _group_kvec := Vector2.ZERO
 var _group_omega: float = 0.0
 var _group_phase: float = 0.0
-
-
-static func _hash01(n: float) -> float:
-	var s := sin(n * 127.1 + 311.7) * 43758.5453
-	return s - floor(s)
 
 
 func build(p: OceanParams) -> void:
@@ -99,9 +107,20 @@ func build(p: OceanParams) -> void:
 	for a in raw_amps:
 		sum_sq += a * a
 	var scale_main := hs / (2.828427 * sqrt(maxf(sum_sq, 0.0001)))
+	# Concentrate part of the swell variance at the peak. This gives
+	# clean conditions long connected shoulders, with shorter, less
+	# regular lines as onshore wind increases. Preserve total Hs.
+	var peak := raw_amps.find(raw_amps.max())
+	var ordered := lerpf(0.63, 0.12, smoothstep(-0.25, 0.95, p.wind))
+	dirs[peak] = main_dir
+	c_ks[peak] = peak_k
+	c_oms[peak] = peak_omega
 	var main_amps: Array[float] = []
-	for a in raw_amps:
-		main_amps.append(a * scale_main)
+	for i in N_MAIN:
+		var variance := (1.0 - ordered) * raw_amps[i] * raw_amps[i]
+		if i == peak:
+			variance += ordered * sum_sq
+		main_amps.append(sqrt(variance) * scale_main)
 
 	# Wind chop: short components in the wind direction (onshore wind blows
 	# with the swell, offshore wind blows against it).
@@ -151,17 +170,22 @@ func build(p: OceanParams) -> void:
 		amps.append(a_i)
 		omegas.append(c_oms[i])
 		phases.append(c_ph[i])
-		# GPU-Gems style: Q = steep / (k * A * N) per component.
-		qs.append(gerstner_steep / maxf(k_i * a_i * float(count), 0.000001))
+		# Tiny components must not move the sheet as far as the main swell.
+		qs.append(minf(1.0, gerstner_steep / maxf(k_i * a_i * float(count), 0.000001)))
 		# Pitch weight: big swell components carry the lip; chop barely pitches.
 		pitch_ws.append((a_i / max_main_amp) * (1.0 if i < N_MAIN else 0.15))
 
 	# Wave-group envelope for set waves.
-	_group_kvec = main_dir * (peak_k * 0.45)
-	_group_omega = peak_omega * 0.45
+	# An oblique packet envelope makes successive sections of a
+	# crest reach the breaking threshold at different times.
+	_group_kvec = (main_dir * 0.45 + main_dir.orthogonal() * 0.28) * peak_k
+	_group_omega = peak_omega * 0.225 # packets travel slower than individual crests
 	_group_phase = rng.randf_range(0.0, TAU)
 
-	_solve_break_at(0.0)
+	displacement_limit = minf(2.1 * hs, 0.22 * peak_length)
+	_build_propagation()
+	break_u = break_u_at(0.0)
+	break_depth = TerrainProfile.physics_depth_at(0.0, TerrainProfile.shore_z_at(0.0, p) - break_u, p)
 
 
 func group_strength() -> float:
@@ -172,61 +196,82 @@ func stokes_base() -> float:
 	return 0.05 + 0.16 * params.steepness_t()
 
 
-## Green's-law shoaling factor for the peak component at this depth.
-func shoal_factor(depth: float) -> float:
-	if depth <= 0.05:
-		return 1.0
+## Solve k*tanh(k*h) = omega²/g for the peak wave. The initial
+## estimate approaches both the shallow and deep water limits.
+func local_k(depth: float) -> float:
 	var h := maxf(depth, 0.35)
-	var k := peak_k
+	var k := peak_k / sqrt(tanh(peak_k * h))
 	for i in 3:
 		var th := tanh(k * h)
-		if th < 0.01:
-			th = 0.01
-		k = peak_omega * peak_omega / (G * th)
-	var c := peak_omega / maxf(k, 0.000001)
-	var x := 2.0 * k * h
-	var cg := 0.5 * c if x > 20.0 else 0.5 * c * (1.0 + x / sinh(x))
-	var cg_deep := 0.5 * peak_omega / peak_k
-	return clampf(sqrt(cg_deep / maxf(cg, 0.000001)), 0.45, 2.4)
+		k -= (k * th - peak_k) / (th + k * h * (1.0 - th * th))
+	return k
+
+
+func _shoal(depth: float, k: float) -> float:
+	var x := 2.0 * k * maxf(depth, 0.35)
+	var n := 1.0 if x > 20.0 else 1.0 + x / sinh(x)
+	return clampf(sqrt(k / (peak_k * n)), 0.45, 2.4)
+
+
+func shoal_factor(depth: float) -> float:
+	return _shoal(depth, local_k(depth))
 
 
 func hs_local(depth: float) -> float:
 	return hs * shoal_factor(depth)
 
 
-## Depth-limit saturation: 1 in deep water, easing down as Hs approaches
-## gamma*h (the wave can no longer stand taller than the water is deep).
-func _limit_scale(depth: float, hs_loc: float) -> float:
-	var limit := params.gamma() * maxf(depth, 0.3) / maxf(hs_loc, 0.01)
-	var sat := 1.0 - TerrainProfile.ss(0.65, 1.25, limit)
-	var capped := clampf(limit, 0.35, 1.0)
-	return lerpf(1.0, capped, sat * 0.85)
+## Precompute travel distance and shoaling on fixed transects. Integrating
+## from offshore keeps crests straight in deep water. A moving quadrature
+## grid made the apparent wave speed change as samples crossed the bar.
+func _build_propagation() -> void:
+	var key := [peak_k, params.wave_seed, params.deep_depth_m, params.beach_slope,
+		params.bar_position_m, params.sandbar_height, params.break_intensity]
+	if key == _propagation_key:
+		return
+	_propagation_key = key
+	_propagation = Image.create_empty(COLS, ROWS, false, Image.FORMAT_RGF)
+	_offshore_rate = local_k(params.deep_depth_m) / peak_k
+	for col in COLS:
+		var x := (col - (COLS - 1) * 0.5) * DX
+		var profile := TerrainProfile.transect(x, params)
+		var previous := _offshore_rate
+		var distance := MAX_U * _offshore_rate
+		for row in range(ROWS - 1, -1, -1):
+			var depth := TerrainProfile.transect_depth(row * DU, profile, params)
+			var k := local_k(depth)
+			var rate := minf(k / peak_k, 4.0)
+			if row < ROWS - 1:
+				distance -= 0.5 * DU * (rate + previous)
+			_propagation.set_pixel(col, row, Color(distance, _shoal(depth, k), 0.0))
+			previous = rate
+	if _propagation_texture:
+		_propagation_texture.update(_propagation)
 
 
-func _warp_integrand(u: float, x: float) -> float:
+## Manual bilinear sampling also works on WebGL devices without float filtering.
+func _travel(u: float, x: float) -> Vector2:
+	var col := clampf(x / DX + (COLS - 1) * 0.5, 0.0, COLS - 1)
+	var row := clampf(u / DU, 0.0, ROWS - 1)
+	var i := mini(int(col), COLS - 2)
+	var j := mini(int(row), ROWS - 2)
+	var a := _propagation.get_pixel(i, j).lerp(_propagation.get_pixel(i + 1, j), col - i)
+	var b := _propagation.get_pixel(i, j + 1).lerp(_propagation.get_pixel(i + 1, j + 1), col - i)
+	var v := a.lerp(b, row - j)
+	return Vector2(v.r + maxf(u - MAX_U, 0.0) * _offshore_rate, v.g)
+
+
+func _peak_coordinate(x: float, z: float) -> float:
 	var shore := TerrainProfile.shore_z_at(x, params)
-	var depth := TerrainProfile.physics_depth_at(x, shore - u, params)
-	return 1.0 / maxf(sqrt(tanh(peak_k * maxf(depth, 0.02))), 0.33)
+	return main_dir.dot(Vector2(x, shore * _offshore_rate - _travel(shore - z, x).x))
 
 
-## Phase-warped offshore distance: integral of c_deep/c_local from the
-## shoreline out to u. Wavelengths compress shoreward because the
-## integrand rises above 1 in shallow water (waves slow down, crests
-## bunch). Clamped to 3x compression at the waterline. (Mirrored in shader.)
-func warp_offshore(u: float, x: float) -> float:
-	if u <= 0.0:
-		return 0.0
-	var steps := 6
-	var sum := 0.0
-	var prev_u := 0.0
-	var prev_f := _warp_integrand(0.0, x)
-	for i in range(1, steps + 1):
-		var uu := u * float(i) / float(steps)
-		var f := _warp_integrand(uu, x)
-		sum += (prev_f + f) * 0.5 * (uu - prev_u)
-		prev_u = uu
-		prev_f = f
-	return sum
+## Speed along the swell heading, measured from the same phase field as
+## the visible waves. Account for oblique swell and the curved sandbar.
+func phase_speed_at(x: float, z: float) -> float:
+	var d := main_dir * 0.5
+	var stretch := _peak_coordinate(x + d.x, z + d.y) - _peak_coordinate(x - d.x, z - d.y)
+	return peak_omega / (peak_k * clampf(stretch, 0.8, 4.0))
 
 
 func group_env_at(warped_pos: Vector2, t: float) -> float:
@@ -248,13 +293,16 @@ func _scalars_at(x: float, z: float, t: float) -> Dictionary:
 	var shore := TerrainProfile.shore_z_at(x, params)
 	var u := shore - z
 	var depth := TerrainProfile.physics_depth_at(x, z, params)
-	var shoal := shoal_factor(depth)
-	var warp_u := warp_offshore(u, x) if u > 0.0 else 0.0
-	var wpos := Vector2(x, shore - warp_u)
+	var travel := _travel(u, x)
+	var shoal := travel.y
+	var wpos := Vector2(x, shore * _offshore_rate - travel.x)
 	var env := group_env_at(wpos, t)
 	var hs_loc := hs * shoal * env
-	var limit := _limit_scale(depth, hs_loc)
-	var sat := 1.0 - TerrainProfile.ss(0.65, 1.25, params.gamma() * maxf(depth, 0.3) / maxf(hs_loc, 0.01))
+	var ratio := params.gamma() * maxf(depth, 0.3) / maxf(hs_loc, 0.01)
+	var sat := 1.0 - TerrainProfile.ss(0.65, 1.25, ratio)
+	# Dissipate the broken wave, retaining a small bore for runup.
+	var limit := lerpf(1.0, minf(ratio, 1.0), sat)
+	limit = maxf(limit, minf(1.0, 0.95 / hs_loc))
 	var b := 0.0
 	if depth > 0.05:
 		b = hs_loc / (params.gamma() * maxf(depth, 0.35))
@@ -263,7 +311,7 @@ func _scalars_at(x: float, z: float, t: float) -> Dictionary:
 	var pitch_on := TerrainProfile.ss(0.5, 0.88, b) * (1.0 - 0.85 * TerrainProfile.ss(1.15, 1.6, b))
 	pitch_on *= TerrainProfile.ss(1.2, 2.6, depth)
 	return {
-		"depth": depth, "shoal": shoal, "warp_u": warp_u, "wpos": wpos,
+		"depth": depth, "shoal": shoal, "wpos": wpos,
 		"env": env, "hs_loc": hs_loc, "limit": limit, "sat": sat,
 		"b": b, "pitch_on": pitch_on, "shore": shore, "u": u,
 	}
@@ -300,13 +348,13 @@ func _surface_point(px: float, pz: float, t: float, sc: Dictionary, full_y: bool
 	# Crest factor of the summed surface (0 in troughs, ~1 at the crest
 	# of the total wave). Throw + lip drop key off this, not per-component
 	# phase, so components pitch together as one lip.
-	var cf := clampf((h / maxf(float(sc["hs_loc"]), 0.05) + 0.10) / 0.60, 0.0, 1.0)
+	var cf := clampf((h / maxf(float(sc["hs_loc"]), 0.05) + 0.09) / 0.52, 0.0, 1.0)
 	var cf3 := cf * cf * cf
 	var depth: float = sc["depth"]
 	var shallow_t := 1.0 - TerrainProfile.ss(2.0, 14.0, depth)
 	var stokes := stokes_base() * (0.35 + 0.65 * shallow_t)
-	h += stokes * h * absf(h) / maxf(float(sc["hs_loc"]), 0.05)
-	h -= pitch_on * cf3 * cf3 * cf * cf * t_gain * 0.012 * float(sc["hs_loc"]) * total_scale
+	h += stokes * h * h / maxf(float(sc["hs_loc"]), 0.05)
+	h -= pitch_on * cf3 * cf3 * cf * cf * t_gain * 0.012 * hs * total_scale
 	var sat: float = sc["sat"]
 	# Saturation damps the base Gerstner motion in the collapsed
 	# breaker, but only lightly damps the pitch/throw: folding the lip
@@ -314,7 +362,9 @@ func _surface_point(px: float, pz: float, t: float, sc: Dictionary, full_y: bool
 	var horiz := horiz_base * total_scale * (1.0 - 0.65 * sat) + horiz_pitch * total_scale * (1.0 - 0.25 * sat)
 	# Lip throw: the pitched crest is shoved forward (propagation
 	# direction) as one sheet, opening the tube over the face.
-	horiz += main_dir * (t_gain * pitch_on * 0.28 * float(sc["hs_loc"]) * cf3) * total_scale * (1.0 - 0.25 * sat)
+	horiz += main_dir * (t_gain * pitch_on * 0.28 * hs * cf3) * total_scale * (1.0 - 0.25 * sat)
+	# Smoothly bound the entire displacement, including the pitched lip.
+	horiz /= sqrt(1.0 + horiz.length_squared() / (displacement_limit * displacement_limit))
 	# Horizontal motion dies out at the waterline (the sheet roots to sand).
 	horiz *= 0.15 + 0.85 * TerrainProfile.ss(0.0, 3.0, depth)
 	var wx := px + horiz.x
@@ -386,46 +436,26 @@ func _solve_branches(x: float, z: float, t: float) -> Array:
 		return out
 	# Pitching zone: the surface folds. Sweep the parametric line through
 	# the target along propagation, then Newton-snap each candidate that
-	# passes near it and collect the distinct branches. The sweep must span
-	# the maximum horizontal displacement (sheets crossing the target can
-	# originate ~0.3L away in param space on heavy waves), so candidates
-	# are greedily thinned to the 8 best-separated nearest ones to bound
-	# the Newton cost.
-	var w: float = maxf(peak_length * 0.28, 8.0)
-	var steps := 45
-	var samples: Array = [] ## [sd, world_dist, param] for every sweep sample
-	for si in steps:
-		var sd := lerpf(-w, w, float(si) / float(steps - 1))
-		var p0 := target + main_dir * sd
-		var pt0 := _surface_point(p0.x, p0.y, t, {}, false)
-		var dd := Vector2(pt0.x, pt0.z).distance_to(target)
-		samples.append([sd, dd, p0])
-	# Sheet crossings appear as local minima of world distance along the
-	# sweep. Snap each local minimum (nearest first, capped) — robust
-	# even where the sweep image hovers near the target across a fold.
-	var cand: Array = []
-	var global_i := 0
-	for i in samples.size():
-		if float(samples[i][1]) < float(samples[global_i][1]):
-			global_i = i
-	for i in samples.size():
-		var dd2: float = float(samples[i][1])
-		if dd2 > 6.0:
+	# passes near it. The displacement bound guarantees every possible
+	# branch lies within this radius, independent of the swell period.
+	var w := displacement_limit + 0.5
+	var steps := 2 * ceili(w / 0.7) + 1
+	# Refine local minima of world-space error along the transect.
+	# The first and last samples are eligible near the displacement bound.
+	var previous := INF
+	var current := INF
+	for si in range(steps + 1):
+		var next := INF
+		if si < steps:
+			var probe := target + main_dir * lerpf(-w, w, float(si) / (steps - 1))
+			var world := _surface_point(probe.x, probe.y, t, {}, false)
+			next = Vector2(world.x, world.z).distance_squared_to(target)
+		var candidate := current <= previous and current <= next and current < 36.0
+		previous = current
+		current = next
+		if not candidate:
 			continue
-		var is_min := true
-		if i > 0 and float(samples[i - 1][1]) < dd2:
-			is_min = false
-		if i < samples.size() - 1 and float(samples[i + 1][1]) < dd2:
-			is_min = false
-		if is_min or i == global_i:
-			cand.append(samples[i])
-	cand.sort_custom(func(a: Array, b: Array) -> bool: return float(a[1]) < float(b[1]))
-	var picked: Array = []
-	for r in cand:
-		picked.append(r[2])
-		if picked.size() >= 8:
-			break
-	for p0 in picked:
+		var p0 := target + main_dir * lerpf(-w, w, float(si - 1) / (steps - 1))
 		var res := _snap_param(p0, target, t)
 		if not res[2]:
 			continue
@@ -492,14 +522,7 @@ func crest_norm_at(x: float, z: float, t: float) -> float:
 
 ## Breaking index: >>1 means the depth-limited criterion is exceeded.
 func break_index_at(x: float, z: float, t: float) -> float:
-	var depth := TerrainProfile.physics_depth_at(x, z, params)
-	if depth <= 0.05:
-		return 0.0
-	var shore := TerrainProfile.shore_z_at(x, params)
-	var warp_u := warp_offshore(shore - z, x) if z < shore else 0.0
-	var env := group_env_at(Vector2(x, shore - warp_u), t)
-	var hs_loc := hs * shoal_factor(depth) * env
-	return hs_loc / (params.gamma() * maxf(depth, 0.35))
+	return float(_scalars_at(x, z, t)["b"])
 
 
 ## One-shot surface query: height + normal + pitch + overhead/covered at a
@@ -569,41 +592,27 @@ func curl_at(x: float, z: float, t: float, ref_y: float = -INF) -> Vector3:
 func thickness_at(x: float, z: float, t: float, ref_y: float = INF) -> float:
 	return height_at(x, z, t, ref_y) - TerrainProfile.seabed_elevation_at(x, z, params)
 
-## First depth-limit crossing walking in from deep water at along-shore x.
-func _solve_break_at(x: float) -> void:
-	break_u = 0.0
-	break_depth = 0.0
-	var prev_u := 280.0
-	var prev_over := false
-	var u := 280.0
-	while u >= 0.0:
-		var z := TerrainProfile.shore_z_at(x, params) - u
-		var depth := TerrainProfile.physics_depth_at(x, z, params)
-		var over := hs_local(depth) >= params.gamma() * maxf(depth, 0.35)
-		if over and not prev_over and u < 279.0:
-			var f := clampf((u - prev_u) / 4.0, 0.0, 1.0)
-			break_u = lerpf(prev_u, u, f)
-			break_depth = depth
-			return
-		prev_over = over
-		prev_u = u
-		u -= 2.0
-	break_u = 0.0
-	break_depth = 0.0
-
-
-## Offshore distance where the breaker trips at along-shore x (for guides).
+## First depth-limit crossing from offshore. Use the same solve for
+## the lineup, the guide and the depth reported in Wave Lab.
 func break_u_at(x: float) -> float:
-	var prev_over := false
-	var u := 260.0
+	var shore := TerrainProfile.shore_z_at(x, params)
+	var gamma := params.gamma()
+	var u := MAX_U
 	while u >= 0.0:
-		var z := TerrainProfile.shore_z_at(x, params) - u
-		var depth := TerrainProfile.physics_depth_at(x, z, params)
-		var over := hs_local(depth) >= params.gamma() * maxf(depth, 0.35)
-		if over and not prev_over and u < 259.0:
-			return u
-		prev_over = over
-		u -= 4.0
+		var depth := TerrainProfile.physics_depth_at(x, shore - u, params)
+		if hs_local(depth) >= gamma * maxf(depth, 0.35):
+			if u == MAX_U:
+				return MAX_U
+			var outer := u + 2.0
+			for i in 8:
+				var mid := (u + outer) * 0.5
+				var h := TerrainProfile.physics_depth_at(x, shore - mid, params)
+				if hs_local(h) >= gamma * maxf(h, 0.35):
+					u = mid
+				else:
+					outer = mid
+			return (u + outer) * 0.5
+		u -= 2.0
 	return 0.0
 
 
@@ -622,8 +631,11 @@ func apply_to_material(mat: ShaderMaterial, sun_dir: Vector3, sun_color: Color, 
 	mat.set_shader_parameter("u_wave_misc", misc)
 	mat.set_shader_parameter("u_wave_count", count)
 	mat.set_shader_parameter("u_hs", hs)
-	mat.set_shader_parameter("u_peak_k", peak_k)
-	mat.set_shader_parameter("u_peak_omega", peak_omega)
+	if not _propagation_texture:
+		_propagation_texture = ImageTexture.create_from_image(_propagation)
+	mat.set_shader_parameter("u_propagation", _propagation_texture)
+	mat.set_shader_parameter("u_grid", Vector3(DX, DU, _offshore_rate))
+	mat.set_shader_parameter("u_displacement_limit", displacement_limit)
 	mat.set_shader_parameter("u_gamma", params.gamma())
 	mat.set_shader_parameter("u_stokes_base", stokes_base())
 	mat.set_shader_parameter("u_pitch", Vector3(params.pitch_gain(), params.throw_gain() * 0.012, params.throw_gain()))

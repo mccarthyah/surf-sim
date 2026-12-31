@@ -82,7 +82,7 @@ func throw_gain() -> float:
 		BREAK_PLUNGING:
 			base = 11.5
 		BREAK_HEAVY:
-			base = 7.5
+			base = 13.5
 	return base * curl_pitch * (0.7 + 0.3 * steepness_t())
 
 

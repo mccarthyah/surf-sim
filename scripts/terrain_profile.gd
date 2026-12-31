@@ -47,18 +47,29 @@ static func physics_depth_at(x: float, z: float, p: OceanParams) -> float:
 	var u := shore - z ## metres offshore from the waterline
 	if u <= 0.0:
 		return 0.0
+	return transect_depth(u, transect(x, p), p)
+
+
+## Bar position, bar height and rip strength stay constant along one
+## cross-shore transect. Reuse them when building the travel map.
+static func transect(x: float, p: OceanParams) -> Vector3:
 	var ph := seed_phases(p)
-	var slope_rate := lerpf(0.030, 0.105, p.beach_slope)
-	var depth := lerpf(slope_rate * u, p.deep_depth_m, ss(80.0, 240.0, u))
 	var bar_pos := p.bar_position_m + 22.0 * sin(x * 0.011 + ph.z) + 10.0 * sin(x * 0.031 + ph.x)
 	var bar_factor := 0.75 + 0.25 * sin(x * 0.009 + 1.3 + ph.y)
-	var d_bar := u - bar_pos
-	depth -= p.sandbar_height * bar_factor * exp(-(d_bar * d_bar) / (2.0 * 22.0 * 22.0))
-	var rip_x := 130.0 * sin(ph.z * 1.7)
-	var rip_depth := 1.1 * (0.4 + 0.6 * p.break_intensity)
-	var dx := x - rip_x
+	var dx := x - 130.0 * sin(ph.z * 1.7)
+	var rip_depth := 1.1 * (0.4 + 0.6 * p.break_intensity) * exp(-(dx * dx) / (2.0 * 18.0 * 18.0))
+	return Vector3(bar_pos, p.sandbar_height * bar_factor, rip_depth)
+
+
+static func transect_depth(u: float, profile: Vector3, p: OceanParams) -> float:
+	if u <= 0.0:
+		return 0.0
+	var slope_rate := lerpf(0.030, 0.105, p.beach_slope)
+	var depth := lerpf(slope_rate * u, p.deep_depth_m, ss(80.0, 240.0, u))
+	var d_bar := u - profile.x
+	depth -= profile.y * exp(-(d_bar * d_bar) / (2.0 * 22.0 * 22.0))
 	var du := u - 55.0
-	depth += rip_depth * exp(-(dx * dx) / (2.0 * 18.0 * 18.0)) * exp(-(du * du) / (2.0 * 28.0 * 28.0))
+	depth += profile.z * exp(-(du * du) / (2.0 * 28.0 * 28.0))
 	# Keep the bar crest submerged: beyond 30 m offshore the bottom never
 	# shallows above ~1.15 m (no awash sand smears through the surf zone).
 	return maxf(depth, maxf(u * 0.004, lerpf(0.0, 1.15, ss(6.0, 55.0, u))))

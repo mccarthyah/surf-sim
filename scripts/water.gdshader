@@ -1,5 +1,7 @@
 shader_type spatial;
-render_mode blend_mix, cull_disabled, unshaded;
+// The front of a curling sheet must occlude its back, even when the
+// triangles overlap in screen space.
+render_mode blend_mix, depth_draw_always, cull_disabled, unshaded;
 
 // ---------------------------------------------------------------------------
 // 3D ocean surface: directional Gerstner spectrum (deep-water dispersion),
@@ -15,8 +17,9 @@ uniform int u_wave_count = 20;
 uniform float u_time = 0.0;
 
 uniform float u_hs = 1.9;
-uniform float u_peak_k = 0.06;
-uniform float u_peak_omega = 0.74;
+uniform highp sampler2D u_propagation : filter_nearest, repeat_disable;
+uniform vec3 u_grid; // spacing alongshore, offshore and deep-water phase stretch
+uniform float u_displacement_limit;
 uniform float u_gamma = 0.78;
 uniform float u_stokes_base = 0.13;
 uniform float u_foam_intensity = 0.65;
@@ -103,46 +106,20 @@ float seabed_elev_at(vec2 xz) {
 }
 
 
-float shoal_factor(float depth) {
-	if (depth <= 0.05) {
-		return 1.0;
-	}
-	float h = max(depth, 0.35);
-	float k = u_peak_k;
-	for (int i = 0; i < 3; i++) {
-		float th = max(tanh(k * h), 0.01);
-		k = u_peak_omega * u_peak_omega / (9.81 * th);
-	}
-	float c = u_peak_omega / max(k, 0.000001);
-	float x = 2.0 * k * h;
-	float cg = x > 20.0 ? 0.5 * c : 0.5 * c * (1.0 + x / sinh(x));
-	float cg_deep = 0.5 * u_peak_omega / max(u_peak_k, 0.000001);
-	return clamp(sqrt(cg_deep / max(cg, 0.000001)), 0.45, 2.4);
-}
-
-
-float warp_integrand(float u, float x) {
-	float shore = shore_z_at(x);
-	float depth = physics_depth_at(vec2(x, shore - u));
-	return 1.0 / max(sqrt(tanh(u_peak_k * max(depth, 0.02))), 0.33);
-}
-
-
-float warp_offshore(float u, float x) {
-	if (u <= 0.0) {
-		return 0.0;
-	}
-	float sum = 0.0;
-	float prev_u = 0.0;
-	float prev_f = warp_integrand(0.0, x);
-	for (int i = 1; i <= 6; i++) {
-		float uu = u * float(i) / 6.0;
-		float f = warp_integrand(uu, x);
-		sum += (prev_f + f) * 0.5 * (uu - prev_u);
-		prev_u = uu;
-		prev_f = f;
-	}
-	return sum;
+// Same map and bilinear interpolation as WaveSpectrum3D._travel().
+vec2 travel(float u, float x) {
+	ivec2 last = textureSize(u_propagation, 0) - ivec2(1);
+	vec2 grid = vec2(x, u) / u_grid.xy + vec2(float(last.x) * 0.5, 0.0);
+	grid = clamp(grid, vec2(0.0), vec2(last));
+	ivec2 ij = min(ivec2(grid), last - ivec2(1));
+	vec2 f = grid - vec2(ij);
+	vec2 a = mix(texelFetch(u_propagation, ij, 0).rg,
+		texelFetch(u_propagation, ij + ivec2(1, 0), 0).rg, f.x);
+	vec2 b = mix(texelFetch(u_propagation, ij + ivec2(0, 1), 0).rg,
+		texelFetch(u_propagation, ij + ivec2(1, 1), 0).rg, f.x);
+	vec2 v = mix(a, b, f.y);
+	v.x += max(u - float(last.y) * u_grid.y, 0.0) * u_grid.z;
+	return v;
 }
 
 
@@ -199,14 +176,15 @@ vec3 surf_point(vec2 p, vec2 wpos, float total, float hs_loc, float depth, float
 		horiz_pitch += pitch_disp * dir;
 	}
 	float hgt = h_sum * total;
-	float cf = clamp((hgt / max(hs_loc, 0.05) + 0.10) / 0.60, 0.0, 1.0);
+	float cf = clamp((hgt / max(hs_loc, 0.05) + 0.09) / 0.52, 0.0, 1.0);
 	float cf3 = cf * cf * cf;
 	float shallow_t = 1.0 - smoothstep(2.0, 14.0, depth);
 	float stokes = u_stokes_base * (0.35 + 0.65 * shallow_t);
-	hgt += stokes * hgt * abs(hgt) / max(hs_loc, 0.05);
-	hgt -= pitch_on * cf3 * cf3 * cf * cf * u_pitch.y * hs_loc * total;
+	hgt += stokes * hgt * hgt / max(hs_loc, 0.05);
+	hgt -= pitch_on * cf3 * cf3 * cf * cf * u_pitch.y * u_hs * total;
 	vec2 horiz = horiz_base * total * (1.0 - 0.65 * sat) + horiz_pitch * total * (1.0 - 0.25 * sat);
-	horiz += u_main_dir * (u_pitch.z * pitch_on * 0.28 * hs_loc * cf3) * total * (1.0 - 0.25 * sat);
+	horiz += u_main_dir * (u_pitch.z * pitch_on * 0.28 * u_hs * cf3) * total * (1.0 - 0.25 * sat);
+	horiz *= inversesqrt(1.0 + dot(horiz, horiz) / (u_displacement_limit * u_displacement_limit));
 	horiz *= 0.15 + 0.85 * smoothstep(0.0, 3.0, depth);
 	vec2 wxz = p + horiz;
 	float bed = seabed_elev_at(wxz);
@@ -220,10 +198,9 @@ vec3 sample_surface(vec2 xz, out float depth, out float hs_loc, out float bidx, 
 	float shore = shore_z_at(xz.x);
 	float u = shore - xz.y;
 	depth = physics_depth_at(xz);
-	float shoal = shoal_factor(depth);
-
-	float warp_u = u > 0.0 ? warp_offshore(u, xz.x) : 0.0;
-	vec2 wpos = vec2(xz.x, shore - warp_u);
+	vec2 propagation = travel(u, xz.x);
+	float shoal = propagation.y;
+	vec2 wpos = vec2(xz.x, shore * u_grid.z - propagation.x);
 
 	float gphase = dot(u_group.xy, wpos) - u_group.z * u_time + u_group.w;
 	float genv1 = 0.5 + 0.5 * cos(gphase);
@@ -232,7 +209,8 @@ vec3 sample_surface(vec2 xz, out float depth, out float hs_loc, out float bidx, 
 	hs_loc = max(u_hs * shoal * genv, 0.01);
 	float limit_ratio = u_gamma * max(depth, 0.3) / hs_loc;
 	float sat = 1.0 - smoothstep(0.65, 1.25, limit_ratio);
-	float limit_scale = mix(1.0, clamp(limit_ratio, 0.35, 1.0), sat * 0.85);
+	float limit_scale = mix(1.0, min(limit_ratio, 1.0), sat);
+	limit_scale = max(limit_scale, min(1.0, 0.95 / hs_loc));
 	float total = shoal * limit_scale * genv;
 
 	bidx = depth > 0.05 ? hs_loc / (u_gamma * max(depth, 0.35)) : 0.0;
@@ -267,7 +245,9 @@ void vertex() {
 	v_world_pos = P;
 	v_normal = nrm;
 	v_depth = depth;
-	v_height_norm = clamp(P.y / hs_loc * 0.5 + 0.5, 0.0, 1.0);
+	// Normalize by the remaining wave height in the surf zone.
+	float local_height = min(hs_loc, max(0.95, u_gamma * depth));
+	v_height_norm = clamp(P.y / local_height * 0.5 + 0.5, 0.0, 1.0);
 	v_break_index = bidx;
 	v_jac = clamp(1.0 - cr.y, -1.0, 1.0);
 	v_pitch = pitch_on;
@@ -305,7 +285,7 @@ void fragment() {
 	vec3 wp = v_world_pos;
 
 	// Procedural detail normal from scrolling noise gradients.
-	vec2 fp = wp.xz * 0.5 + vec2(0.0, -u_time * 0.8);
+	vec2 fp = wp.xz * 0.68 - u_main_dir * (u_time * 0.82);
 	float n0 = fbm(fp);
 	float nx = fbm(fp + vec2(0.08, 0.0));
 	float nz = fbm(fp + vec2(0.0, 0.08));
@@ -320,7 +300,7 @@ void fragment() {
 	col += u_sun_color * diff * 0.24;
 
 	// Sculpt wave faces: seaward-facing slopes sit darker, crests lighter.
-	float face_shade = clamp(0.72 + nrm.z * 1.7 + (v_height_norm - 0.5) * 0.5, 0.42, 1.32);
+	float face_shade = clamp(0.72 + dot(nrm.xz, u_main_dir) * 1.7 + (v_height_norm - 0.5) * 0.5, 0.42, 1.32);
 	col *= face_shade;
 
 	// Tube interior: the underside of a pitching lip goes dark and glassy.
@@ -337,22 +317,29 @@ void fragment() {
 	float through = pow(max(dot(-view_dir, u_sun_dir), 0.0), 3.0) * v_height_norm;
 	col += u_sun_color * through * 0.25;
 
-	// Foam: crest streaks + depth-limited breaking + whitewash + shoreline.
-	float foam_noise = fbm(vec2(wp.x * 0.26, (wp.z - u_time * 2.0) * 0.26));
-	float foam_noise2 = fbm(vec2(wp.x * 0.09 + 7.3, (wp.z - u_time * 2.8) * 0.30));
-	float crest_foam = smoothstep(0.86, 0.98, v_height_norm) * smoothstep(0.25, 0.6, v_jac) * u_foam_intensity * 0.55;
-	float break_foam = smoothstep(0.95, 1.35, v_break_index) * (0.30 + 0.70 * foam_noise) * u_foam_intensity;
-	float whitewash = (1.0 - smoothstep(u_break_depth * 0.3, u_break_depth * 0.62, v_depth))
-		* smoothstep(0.52, 0.80, foam_noise2) * u_foam_intensity;
+	// Use the crest and sheet compression to start a moving foam line.
+	// Broken water trails behind it, leaving clean shoulders between sets.
+	vec2 across = vec2(u_main_dir.y, -u_main_dir.x);
+	vec2 uv = vec2(dot(wp.xz, across), dot(wp.xz, u_main_dir));
+	float foam_noise = fbm((uv - vec2(0.0, u_time * 2.0)) * vec2(0.42, 0.82));
+	float foam_noise2 = fbm((uv - vec2(7.3, u_time * 2.8)) * vec2(0.13, 0.36));
+	float crest = smoothstep(0.54, 0.72, v_height_norm + (foam_noise - 0.5) * 0.13);
+	float breaking = smoothstep(0.72, 1.18, v_break_index);
+	float compression = smoothstep(0.24, 0.82, v_jac);
+	float crest_foam = crest * (0.18 + 0.66 * compression) * u_foam_intensity;
+	float break_foam = breaking * (0.20 + 0.75 * crest) * (0.42 + foam_noise) * u_foam_intensity;
+	float whitewash = (1.0 - smoothstep(u_break_depth * 0.22, u_break_depth * 0.78, v_depth))
+		* smoothstep(0.30, 0.78, foam_noise2) * u_foam_intensity;
 	whitewash *= 0.45 + 0.55 * smoothstep(0.25, 0.75, foam_noise);
 	float shore_foam = (1.0 - smoothstep(0.05, 0.45, v_depth)) * smoothstep(0.45, 0.8, foam_noise2) * smoothstep(0.17, 0.4, v_thick);
 	// Lip impact + tube underside: compressed/folding surface under a pitch.
-	float lip_foam = smoothstep(0.4, 0.95, v_jac) * smoothstep(0.15, 0.55, v_pitch) * (0.35 + 0.65 * foam_noise) * u_foam_intensity;
-	float under_foam = smoothstep(0.05, 0.55, -nrm.y) * smoothstep(0.1, 0.5, v_pitch) * (0.3 + 0.7 * foam_noise2) * u_foam_intensity;
+	float lip_foam = compression * (0.38 + crest) * v_pitch * (0.25 + foam_noise) * u_foam_intensity;
+	float under_foam = tube * (0.6 + 0.7 * foam_noise2) * u_foam_intensity;
 	// Lace of foam right at the moving waterline (thickness -> 0 at the edge).
 	float edge_foam = (1.0 - smoothstep(0.02, 0.3, v_thick)) * smoothstep(0.0, 0.05, v_thick) * (0.45 + 0.55 * foam_noise2) * smoothstep(0.17, 0.38, v_thick);
-	float foam = clamp(crest_foam + break_foam + whitewash * 0.75 + shore_foam * 0.7 + lip_foam + under_foam * 0.5 + edge_foam * 0.85, 0.0, 1.0);
-	foam = smoothstep(0.34, 0.66, foam + (foam_noise - 0.5) * 0.38);
+	float foam = clamp(crest_foam + break_foam + whitewash * 0.75 + shore_foam * 0.7 + lip_foam + under_foam + edge_foam * 0.85, 0.0, 1.0);
+	foam = smoothstep(0.26, 0.85, foam + (foam_noise - 0.5) * 0.5);
+	foam *= 0.55 + 0.45 * smoothstep(0.22, 0.6, foam_noise + (n0 - 0.5) * 0.45);
 	vec2 delta = wp.xz - u_board.xz;
 	if (dot(delta, delta) < 256.0) {
 		vec2 local = vec2(dot(delta, u_heading), dot(delta, vec2(-u_heading.y, u_heading.x)));
@@ -372,6 +359,7 @@ void fragment() {
 	// clip through the beach curve between sparse rows): fade it out.
 	alpha *= 1.0 - smoothstep(0.7, 1.3, wp.y - v_thick);
 	alpha = max(alpha, foam * 0.96);
+	if (alpha < 0.01) { discard; }
 
 	ALBEDO = col;
 	ALPHA = alpha;

@@ -264,25 +264,24 @@ func _grid_indices(nx: int, nz: int) -> PackedInt32Array:
 
 
 func _build_ocean() -> void:
+	# Concentrate the mesh around the lineup and the sandbar. Roughly
+	# the same vertex budget, with more than twice the detail across a lip.
 	var nx := 260
-	var x0 := -420.0
-	var x1 := 420.0
-	# Non-uniform rows: fine (0.9 m) through the break zone so a pitching
-	# lip/fold actually resolves, coarse offshore and up the beach.
 	var row_z := PackedFloat32Array()
-	for i in 50:
-		row_z.append(lerpf(-420.0, -160.0, float(i) / 50.0))
-	for i in 215:
-		row_z.append(lerpf(-160.0, 35.0, float(i) / 215.0))
-	for i in 21:
-		row_z.append(lerpf(35.0, 70.0, float(i) / 20.0))
+	for i in 42:
+		row_z.append(lerpf(-420.0, -140.0, float(i) / 42.0))
+	for i in 226:
+		row_z.append(lerpf(-140.0, 18.0, float(i) / 226.0))
+	for i in 18:
+		row_z.append(lerpf(18.0, 70.0, float(i) / 17.0))
 	var nz := row_z.size() - 1
 	var verts := PackedVector3Array()
 	var normals := PackedVector3Array()
 	for iz in range(nz + 1):
 		var z := row_z[iz]
 		for ix in range(nx + 1):
-			var x := lerpf(x0, x1, float(ix) / float(nx))
+			var t := 2.0 * float(ix) / float(nx) - 1.0
+			var x := 152.0 * t + 268.0 * t * t * t * t * t
 			verts.append(Vector3(x, 0, z))
 			normals.append(Vector3.UP)
 	var arrays := []
@@ -986,14 +985,19 @@ func _update_camera(delta: float) -> void:
 		var swell := spectrum.main_dir
 		var angle := 0.0
 		if surfer.riding:
-			angle = clampf(swell.angle_to(surfer.vel), -1.5, 1.5) * 0.62
+			# Move alongside the shoulder as the board turns across the
+			# wave, so the crest behind the rider doesn't hide the board.
+			angle = 1.5 * clampf(1.4 * swell.cross(surfer.vel.normalized()), -1.0, 1.0)
 			target += Vector3(surfer.vel.x, 0, surfer.vel.y) * 0.22
 		_follow_angle = angle if _cam_snap else lerpf(_follow_angle, angle, 1.0 - exp(-delta * 3.5))
 		yaw += Vector2.DOWN.angle_to(swell) + _follow_angle
+	var pitch := _cam_pitch
+	if _cam_mode == 1:
+		pitch = minf(pitch + 0.10 * surfer.ride_factor, 1.35)
 	var offset := Vector3(
-		sin(yaw) * cos(_cam_pitch),
-		sin(_cam_pitch),
-		-cos(yaw) * cos(_cam_pitch),
+		sin(yaw) * cos(pitch),
+		sin(pitch),
+		-cos(yaw) * cos(pitch),
 	) * _cam_dist
 	if _cam_snap:
 		_cam_target_smooth = target
@@ -1032,6 +1036,36 @@ func _check_surface_normals() -> bool:
 	return steepest > 0.03
 
 
+func _check_propagation(spec: WaveSpectrum3D) -> bool:
+	var p := spec.params
+	var variance := 0.0
+	for i in WaveSpectrum3D.N_MAIN:
+		variance += 0.5 * spec.amps[i] * spec.amps[i]
+	if absf(4.0 * sqrt(variance) - spec.hs) > 0.001:
+		return false
+	for depth in [0.5, 1.0, 4.0, 15.0, 35.0]:
+		var k := spec.local_k(depth)
+		if absf(k * tanh(k * depth) - spec.peak_k) > 0.00001:
+			return false
+	if absf(spec.break_u - spec.break_u_at(0.0)) > 0.01:
+		return false
+	if absf(spec.hs_local(spec.break_depth) - p.gamma() * spec.break_depth) > 0.01:
+		return false
+	for x in [-75.0, 0.0, 75.0]:
+		var shore := TerrainProfile.shore_z_at(x, p)
+		var previous := INF
+		for i in range(1, 270):
+			var z := shore - i
+			var phase := spec._peak_coordinate(x, z)
+			if not is_finite(phase) or phase >= previous:
+				return false
+			previous = phase
+			var pt := spec.surface_point_raw(x, z, 2.0)
+			if Vector2(pt.x - x, pt.z - z).length() > spec.displacement_limit + 0.001:
+				return false
+	return true
+
+
 func _run_self_test() -> int:
 	var ok := _check_surface_normals()
 	if not ok:
@@ -1041,6 +1075,9 @@ func _run_self_test() -> int:
 		p.apply_preset(String(preset_name))
 		var spec := WaveSpectrum3D.new()
 		spec.build(p)
+		if not _check_propagation(spec):
+			print("WAVE3D_SELF_TEST propagation failed on ", preset_name)
+			ok = false
 		var finite := true
 		var x := -200.0
 		while x <= 200.0 and finite:
@@ -1116,7 +1153,8 @@ func _run_self_test() -> int:
 				inp = Vector2(sin(float(i) * 0.01), cos(float(i) * 0.008))
 			elif s.riding and s.ride_time >= 0.9 and s.ride_time < 1.35:
 				inp.x = 1.0
-			elif s.can_hop and carved and not launched:
+			# A lip can arrive mid-turn. Space is independent of steering.
+			if s.can_hop and not launched:
 				s.request_hop()
 				launched = s.airborne
 			s.update_physics(1.0 / 60.0, inp, float(i + 1) / 60.0)

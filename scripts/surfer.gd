@@ -286,15 +286,19 @@ func return_to_lineup(t: float) -> void:
 	for x in [-25.0, 0.0, 25.0, -50.0, 50.0, -75.0, 75.0]:
 		var shore := TerrainProfile.shore_z_at(x, params)
 		var outside := maxf(spectrum.break_u_at(x), 24.0)
-		for extra in [12.0, 24.0]:
+		for extra in [7.0, 16.0, 25.0]:
 			var start := Vector2(x, shore - outside - extra)
-			var aim := start + spectrum.main_dir * 4.0
-			var s := spectrum.sample_at(aim.x, aim.y, t + 1.8, 0.0)
-			var n: Vector3 = s.normal
-			var face := Vector2(n.x, n.z).dot(spectrum.main_dir)
-			var quality := clampf(face, -0.3, 0.3) - absf(s.height / s.hs_local - 0.08) * 0.4
-			quality -= absf(s.break_index - 0.85) * 0.25 + float(s.covered)
-			if quality > best and n.y > 0.35:
+			# Score a short stretch of face rather than a single steep
+			# point. A lone spike often leaves the board behind the crest.
+			var quality := 0.0
+			for k in 3:
+				var aim := start + spectrum.main_dir * (1.2 + k * 2.2)
+				var s := spectrum.sample_at(aim.x, aim.y, t + 0.8 + k * 0.55, 0.0)
+				var n: Vector3 = s.normal
+				var face := Vector2(n.x, n.z).dot(spectrum.main_dir) * maxf(n.y, 0.0)
+				quality += clampf(face, -0.18, 0.22) - absf(s.height / s.hs_local - 0.04) * 0.34
+				quality -= absf(s.break_index - 0.9) * 0.22 + float(s.covered)
+			if quality > best:
 				best = quality
 				pos = Vector3(start.x, 0.0, start.y)
 	_end_ride()
@@ -455,7 +459,7 @@ func _ride(dt: float, controls: Vector2, downhill: Vector2, face: float, elevati
 
 	# The moving face can carry a board up to the local wave speed.
 	# Angling across it gives more room to accelerate before outrunning it.
-	var wave_speed := spectrum.peak_omega / spectrum.peak_k * sqrt(tanh(spectrum.peak_k * s.depth))
+	var wave_speed := spectrum.phase_speed_at(pos.x, pos.z)
 	var along := heading.dot(spectrum.main_dir)
 	var support := smoothstep(0.0, 0.15, face) * smoothstep(-0.32, -0.05, elevation)
 	var wash := smoothstep(1.0, 1.45, s.break_index) * smoothstep(-0.08, 0.16, elevation)

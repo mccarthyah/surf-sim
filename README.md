@@ -69,35 +69,30 @@ Open the panel in the top right to change the ocean live.
 The water shader and the gameplay code share a wave model. Both evaluate
 the displaced surface at four surrounding points to measure its slope.
 
-- **Directional spectrum** (`WaveSpectrum3D`): 14 log-spaced JONSWAP
-  components around the peak + 6 wind-chop components, each with its own
-  direction spread, amplitude and random phase. Hs is enforced by
-  normalising the spectrum (`Hs = 4·sqrt(Σa²/2)`).
-- **Dispersion**: each component obeys ω² = gk in deep water, so period →
-  wavelength → phase speed are physically linked. A compressed scene clock
-  (`TIME_SCALE`) and a mild amplitude exaggeration (`AMP_VIS`) keep real
-  8-second swell legible inside a diorama-sized bay; both apply identically
-  on CPU and GPU.
-- **Finite-depth effects** (from the bathymetry under each point):
-  phase-speed warp via `sqrt(tanh(kh))`, Green's-law shoaling
-  (amplitude ∝ √(cg_deep/cg)), wavelength compression, a depth limit
-  (heights saturate at γ·h — the breaker criterion), and a Stokes term that
-  sharpens crests / flattens troughs near shore.
-- **Shape**: Gerstner horizontal displacement per component (Q from the
-  steepness control) makes crests peak and troughs flatten; a slow group
-  envelope modulates amplitude so **set waves** arrive in punchier sets.
-- **Curl**: as a wave shoals toward the limit γ·h, a pitching band switches
-  on — Gerstner Q is amplified and crest particles are *thrown* forward
-  (with a slight drop) in proportion to break index, break shape and the
-  Curl slider. The surface genuinely folds: the lip pitches over the face
-  and a tube opens (measured at the surfer's branch: ~1.2 m of overhead on
-  the default and Fun presets, ~3.6 m with full cover on Heavy Barrel — a
-  hollow the surfer can ride inside). Spilling waves barely pitch; Heavy waves
-  pitch hardest. Past the limit the lip collapses into the impact foam.
-- **Breaking & foam**: where shoaled height reaches γ·depth the wave is
-  flagged breaking; the shader paints crest streaks, lip-impact foam
-  (where the folding surface compresses), dark tube interiors, break foam
-  and a whitewash bore, all broken up procedurally.
+- **Swell and chop** use fourteen JONSWAP-style swell components and six
+  wind waves. Calm and offshore conditions concentrate more of the swell
+  energy into a single long crest. Onshore wind spreads it across the
+  spectrum. Normalisation preserves the intended swell height
+  (`Hs = 4·sqrt(Σa²/2)`), with wind chop added separately.
+- **Travel through the bay** starts with deep-water dispersion (ω² = gk).
+  The simulation shortens the period with `TIME_SCALE` and exaggerates the
+  height with `AMP_VIS` to fit the bay. For the peak period it solves
+  ω² = gk tanh(kh) across the seabed, then integrates from offshore toward
+  the beach. Each transect stores the resulting phase and the shoaling
+  factor derived from group speed. The shader reads this map as a texture.
+  The board estimates wave speed from the change in phase along the swell
+  direction. All components use the peak wave's depth correction, an
+  approximation that keeps the simulation practical in the browser.
+- **Sets and peeling** come from an angled envelope moving more slowly
+  than the crests. A section over the sandbar can pitch while its shoulder
+  is still open. Increase Set-wave punch to make this effect stronger.
+  The guide marks the mean depth-limit crossing. Individual set waves can
+  break farther out.
+- **Curl and foam** depend on the local ratio of wave height to breaking
+  depth. A pitching crest can fold over a hollow tube. A smooth limit on
+  displacement keeps the lip within reach of the surface solver. Foam
+  follows the compressed crest, with broken water dissipating toward the
+  shore. A small residual wave keeps the swash moving.
 - **Bathymetry** (`TerrainProfile`): curved shoreline, beach-face slope,
   offshore depth cap, a longshore-varying sandbar (the break zone) and a
   rip channel that deepens one path back out to sea. The same profile
@@ -126,7 +121,7 @@ scenes/main.tscn         Single Node3D root running scripts/main_3d.gd
 scripts/main_3d.gd       Scene assembly: sky/sun, ocean + terrain meshes,
                          decor (palms, rocks, buoys, clouds), cameras, input
 scripts/ocean_params.gd  All tunable parameters + presets (Resource)
-scripts/wave_spectrum.gd JONSWAP spectrum, shoaling/breaking model (CPU)
+scripts/wave_spectrum.gd Swell spectrum, shared travel map and breaking model
 scripts/water.gdshader   GPU mirror of the same wave + foam model
 scripts/terrain_profile.gd  Bathymetry: shore, slope, sandbar, rip
 scripts/surfer.gd        Board + rider, rides WaveSpectrum3D.sample_at()
@@ -146,7 +141,8 @@ bash scripts/export_web.sh                                        # build/web/in
 python3 -m http.server 8000 --bind 0.0.0.0 -d build/web           # serve it
 ```
 
-The `--wave-self-test` flag checks surface normals against nearby heights,
+The `--wave-self-test` flag checks swell energy, finite-depth dispersion,
+crest travel, displacement bounds and surface normals against nearby heights,
 then runs each preset through shoreline, curl, takeoff, carve, pause and
 lineup checks. It also checks a lip launch on Fun Beach Break and tube
 clearance on Heavy Barrel. CI requires `WAVE3D_SELF_TEST PASS` before deploying.
