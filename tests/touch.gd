@@ -53,6 +53,9 @@ func run() -> void:
 		push_error("Touch controls missing")
 		quit(1)
 		return
+	# The sim now boots into single-wave playback; this free-surf flow
+	# (paddle/takeoff/carve) needs it off.
+	sim._set_single_mode(false)
 	var yaw: float = sim._cam_yaw
 	touch(1, "paddle")
 	check(sim._read_move_input() == Vector2.DOWN, "Paddle did not register")
@@ -104,5 +107,31 @@ func run() -> void:
 	check(sim._read_move_input() == Vector2.ZERO, "Lab kept input")
 	sim.panel.set_panel_visible(false)
 	check(pad.visible, "Lab did not restore controls")
+	# Single-wave mode on touch: surf pads hidden, transport cluster shown.
+	sim._set_single_mode(true)
+	check(not pad._buttons["paddle"].visible and pad._buttons["back2"].visible,
+		"Single-mode touch cluster missing")
+	sim._play_t = 10.0
+	touch(4, "back2")
+	touch(4, "back2", false)
+	check(sim._play_t == 8.0, "Touch -2s skip failed")
+	var was_playing: bool = sim._play_playing
+	touch(5, "pause")
+	touch(5, "pause", false)
+	check(sim._play_playing != was_playing, "Touch Play/Pause failed")
+	# Touches on the panel transport bar must reach the GUI (scrub),
+	# not be claimed as a camera orbit by the touch tracker.
+	sim.panel._push_touch_exclusions()
+	var tcenter: Vector2 = sim.panel._transport.get_global_rect().get_center()
+	var yaw2: float = sim._cam_yaw
+	var ev := InputEventScreenTouch.new()
+	ev.index = 9
+	ev.position = tcenter
+	ev.pressed = true
+	root.push_input(ev, true)
+	drag(9, tcenter + Vector2(60, 0))
+	check(sim._cam_yaw == yaw2 and not pad._fingers.has(9), "Touch claimed transport-bar touch")
+	ev.pressed = false
+	root.push_input(ev, true)
 	print("TOUCH_TEST ", "PASS" if failures == 0 else "FAIL")
 	quit(0 if failures == 0 else 1)

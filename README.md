@@ -37,7 +37,8 @@ Changing presets or randomizing the ocean also returns you to the lineup.
 The sim now opens on one big set wave that peels into a tube — a single
 packet component wrapped in a Gaussian envelope, with the surfer's whole
 ride baked offline and played back deterministically. The bottom transport
-bar controls it (**? Controls** reopens the on-screen help card):
+bar controls it (**? Controls** reopens the on-screen help card; on touch
+screens these become big -2s / Play-Pause / +2s / Ride buttons bottom-left):
 **Restart**, **-2s / +2s**, **Play / Pause**, **Ride**
 (jump to takeoff), a scrub slider with the cycle time, and playback speed.
 Keyboard: **Space** play/pause, **← / →** scrub (Shift = faster), **R**

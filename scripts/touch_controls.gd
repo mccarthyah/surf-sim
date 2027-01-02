@@ -7,6 +7,8 @@ signal lineup
 signal camera
 signal pause
 signal lab
+signal skip(seconds: float)
+signal ride
 signal orbit(delta: Vector2)
 
 const NORMAL := Color(0.02, 0.15, 0.21, 0.82)
@@ -19,12 +21,14 @@ var _buttons: Dictionary[String, Button] = {}
 var _fingers: Dictionary[int, String] = {}
 var _paused := false
 var _air_ready := false
+var _single := false
+var _exclusions: Array = []
 
 
 func _ready() -> void:
 	mouse_filter = MOUSE_FILTER_IGNORE
 	set_anchors_and_offsets_preset(PRESET_FULL_RECT)
-	for action in ["left", "right", "out", "paddle", "air", "lineup", "camera", "pause", "lab"]:
+	for action in ["left", "right", "out", "paddle", "air", "lineup", "camera", "pause", "lab", "back2", "fwd2", "ride"]:
 		var b := Button.new()
 		b.mouse_filter = MOUSE_FILTER_IGNORE
 		b.focus_mode = FOCUS_NONE
@@ -40,12 +44,18 @@ func _ready() -> void:
 		_buttons[key].text = "‹" if key == "left" else "›"
 		_buttons[key].add_theme_font_size_override("font_size", 86)
 	_buttons.lab.text = "Wave Lab"
+	_buttons.back2.text = "-2s"
+	_buttons.fwd2.text = "+2s"
+	_buttons.ride.text = "Ride"
+	_buttons.ride.add_theme_stylebox_override("normal", _style(MINT))
+	_buttons.ride.add_theme_color_override("font_color", NORMAL.darkened(0.4))
 	_buttons.paddle.add_theme_stylebox_override("normal", _style(MINT))
 	_buttons.paddle.add_theme_color_override("font_color", NORMAL.darkened(0.4))
 	_buttons.paddle.add_theme_font_size_override("font_size", 28)
 	resized.connect(_layout)
 	visibility_changed.connect(release_all)
 	_layout()
+	call_deferred("_layout")
 
 
 func _style(color: Color) -> StyleBoxFlat:
@@ -61,7 +71,21 @@ func _layout() -> void:
 	release_all()
 	var w := size.x
 	var h := size.y
+	if w <= 0.0 or h <= 0.0:
+		return
 	var edge := 36.0
+	if _single:
+		# Single-wave replay: big transport cluster bottom-left, just
+		# above the panel transport bar; Camera/Wave Lab top-right.
+		var cy := h - 196.0
+		_place("back2", edge, cy, 150, 120)
+		_place("pause", edge + 160, cy, 170, 120)
+		_place("fwd2", edge + 340, cy, 150, 120)
+		_place("ride", edge + 500, cy, 150, 120)
+		var top_y := 24.0 if w >= 1120.0 else 212.0
+		_place("camera", w - edge - 276, top_y, 120, 80)
+		_place("lab", w - edge - 146, top_y, 146, 80)
+		return
 	var bottom := h - 54.0
 	_place("left", edge, bottom - 126, 124, 126)
 	_place("right", edge + 138, bottom - 126, 124, 126)
@@ -80,6 +104,31 @@ func _layout() -> void:
 func _place(key: String, x: float, y: float, w: float, h: float) -> void:
 	_buttons[key].position = Vector2(x, y)
 	_buttons[key].size = Vector2(w, h)
+
+
+## Single-wave mode: swap the (dead) surf pads for a transport cluster
+## of big touch buttons; free-surf mode restores the surf pads.
+func set_single_mode(on: bool) -> void:
+	_single = on
+	for key in ["left", "right", "paddle", "out", "air", "lineup"]:
+		_buttons[key].visible = not on
+	for key in ["back2", "fwd2", "ride"]:
+		_buttons[key].visible = on
+	_layout()
+
+
+## Screen rects (viewport coords) owned by GUI widgets - the transport
+## bar, help card. Touches starting there are left to the widgets
+## (via emulated mouse) instead of being claimed as orbit/buttons.
+func set_exclusions(rects: Array) -> void:
+	_exclusions = rects
+
+
+func _excluded(point: Vector2) -> bool:
+	for r in _exclusions:
+		if (r as Rect2).has_point(point):
+			return true
+	return false
 
 
 func update_state(rider: Surfer3D, paused: bool) -> void:
@@ -115,13 +164,27 @@ func _notification(what: int) -> void:
 
 func _hit(point: Vector2) -> String:
 	for key in _buttons:
-		if _buttons[key].get_global_rect().has_point(point):
+		var b := _buttons[key]
+		if b.visible and b.get_global_rect().has_point(point):
 			return key
 	return ""
 
 
 func _input(event: InputEvent) -> void:
 	if not is_visible_in_tree():
+		return
+	var ev_pos := Vector2.ZERO
+	var has_pos := false
+	if event is InputEventScreenTouch:
+		ev_pos = event.position
+		has_pos = true
+	elif event is InputEventScreenDrag:
+		ev_pos = event.position
+		has_pos = true
+	elif event is InputEventMouse:
+		ev_pos = event.position
+		has_pos = true
+	if has_pos and _excluded(ev_pos):
 		return
 	if event is InputEventScreenTouch:
 		_press(event.index, event.position, event.pressed and not event.canceled)
@@ -146,7 +209,7 @@ func _press(id: int, point: Vector2, down: bool) -> void:
 		_sync_buttons()
 		return
 	var key := _hit(point)
-	if _paused and key not in ["pause", "camera", "lab", "lineup"]:
+	if _paused and key not in ["pause", "camera", "lab", "lineup", "back2", "fwd2", "ride"]:
 		return
 	_fingers[id] = key
 	_sync_buttons()
@@ -156,6 +219,9 @@ func _press(id: int, point: Vector2, down: bool) -> void:
 		"camera": camera.emit()
 		"pause": pause.emit()
 		"lab": lab.emit()
+		"back2": skip.emit(-2.0)
+		"fwd2": skip.emit(2.0)
+		"ride": ride.emit()
 
 
 func _drag(id: int, point: Vector2, delta: Vector2) -> void:
@@ -170,7 +236,7 @@ func _drag(id: int, point: Vector2, delta: Vector2) -> void:
 	var next := _hit(point)
 	if key in ["left", "right", "steer"]:
 		_fingers[id] = next if next in ["left", "right"] else "steer"
-	elif key in ["paddle", "out", "speed", "air"]:
+	elif key in ["paddle", "out", "speed", "air", "back2", "fwd2", "ride"]:
 		_fingers[id] = next if next in ["paddle", "out", "air"] else "speed"
 		if key != "air" and next == "air" and _air_ready:
 			launch.emit()

@@ -14,6 +14,7 @@ signal transport_speed_cycled
 
 const SINGLE_HELP := "Bottom bar: Play/Pause, -2s / +2s, Ride (jump to takeoff), drag the slider to scrub time, 1x cycles speed.\nMouse/touch: drag to orbit, wheel to zoom.\nKeys (click the water first): Space play/pause, arrow keys scrub, R restart, C camera, H panel."
 const FREE_HELP := "WASD / arrow keys paddle and steer - you stand up automatically on takeoff. Space launches off the lip, L returns to the lineup, C cycles camera, drag orbits, wheel zooms.\n\nTouch: on-screen paddle/trim/air buttons, drag the water to orbit.\nTick Single wave ride above for the replay transport bar (play, scrub, rewind)."
+const TOUCH_SINGLE_HELP := "Big buttons bottom-left: -2s, Play/Pause, +2s, Ride. Drag the slider in the bottom bar to scrub time. Drag empty water to orbit the camera. Camera and Wave Lab are top-right."
 
 const INK := Color(0.09, 0.23, 0.29)
 const TEAL := Color(0.05, 0.48, 0.62)
@@ -313,6 +314,13 @@ func _build_ride_hud() -> void:
 
 func enable_touch(controls: Control) -> void:
 	_touch = controls
+	_touch.call("set_single_mode", _single_on)
+	if _single_on:
+		if _help_card != null:
+			_help_card.visible = false
+		if _help_body != null:
+			_help_body.text = TOUCH_SINGLE_HELP
+	_push_touch_exclusions()
 	_help.hide()
 	_shortcuts.hide()
 	_ride_state.add_theme_font_size_override("font_size", 29)
@@ -565,7 +573,8 @@ func _build_transport() -> void:
 	help_btn.custom_minimum_size.x = 78
 	help_btn.pressed.connect(func() -> void:
 		if _help_card != null:
-			_help_card.visible = not _help_card.visible)
+			_help_card.visible = not _help_card.visible
+		_push_touch_exclusions())
 	row.add_child(help_btn)
 	_transport.visible = false
 
@@ -587,16 +596,20 @@ func set_single_mode(on: bool) -> void:
 	if _shape_option != null:
 		_shape_option.disabled = on
 	for key in _sliders.keys():
-		(_sliders[key] as HSlider).disabled = on
+		(_sliders[key] as HSlider).editable = not on
 	if _help_body != null:
-		_help_body.text = SINGLE_HELP if on else FREE_HELP
+		_help_body.text = (TOUCH_SINGLE_HELP if _touch != null else SINGLE_HELP) if on else FREE_HELP
 	if _help != null:
-		_help.text = SINGLE_HELP if on else FREE_HELP
+		_help.text = _help_body.text if _help_body != null else _help.text
+	if on and _touch != null and _help_card != null:
+		_help_card.visible = false
+	_push_touch_exclusions()
 
 
 func set_timeline(t: float, total: float, playing: bool, speed_mult: float) -> void:
 	if _transport == null:
 		return
+	_push_touch_exclusions()
 	_timeline_guard = true
 	_tl_slider.max_value = total
 	_tl_slider.set_value_no_signal(t)
@@ -635,5 +648,19 @@ func _build_help_card() -> void:
 	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	close_row.add_child(spacer)
 	var got_btn := _make_button("Got it - hide")
-	got_btn.pressed.connect(func() -> void: _help_card.visible = false)
+	got_btn.pressed.connect(func() -> void:
+		_help_card.visible = false
+		_push_touch_exclusions())
 	close_row.add_child(got_btn)
+
+## Tell the touch tracker which rects belong to GUI widgets so touches
+## on the transport bar / help card scrub and tap instead of orbiting.
+func _push_touch_exclusions() -> void:
+	if _touch == null:
+		return
+	var rects: Array = []
+	if _transport != null and _transport.visible:
+		rects.append(_transport.get_global_rect())
+	if _help_card != null and _help_card.visible:
+		rects.append(_help_card.get_global_rect())
+	_touch.call("set_exclusions", rects)

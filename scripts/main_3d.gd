@@ -754,6 +754,8 @@ func _process(delta: float) -> void:
 
 	if _single_mode:
 		_apply_playback()
+		if _touch:
+			_touch.update_state(surfer, not _play_playing)
 	elif _touch:
 		_touch.update_state(surfer, params.paused)
 		surfer.update_physics(sdt, _read_move_input(), sim_time)
@@ -938,6 +940,9 @@ func _enable_touch() -> void:
 	_touch.pause.connect(_toggle_pause)
 	_touch.lab.connect(func() -> void: panel.call("set_panel_visible", true))
 	_touch.orbit.connect(_orbit)
+	_touch.skip.connect(_on_transport_skip)
+	_touch.ride.connect(_on_transport_jump_ride)
+	_touch.set_single_mode(_single_mode)
 	panel.call("enable_touch", _touch)
 	panel.call("update_ride_hud", surfer)
 	_touch.update_state(surfer, params.paused)
@@ -1004,6 +1009,8 @@ func _set_single_mode(on: bool) -> void:
 			panel.call("set_single_mode", true)
 			panel.call("refresh_from_params")
 			panel.call("set_timeline", 0.0, spectrum.single_T, true, 1.0)
+		if _touch != null:
+			_touch.set_single_mode(true)
 	else:
 		for k in keys:
 			if _saved_params.has(k):
@@ -1018,6 +1025,9 @@ func _set_single_mode(on: bool) -> void:
 		if panel != null:
 			panel.call("set_single_mode", false)
 			panel.call("refresh_from_params")
+		if _touch != null:
+			_touch.set_single_mode(false)
+		_set_camera_mode(1)
 		_queue_lineup()
 
 
