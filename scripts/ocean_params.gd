@@ -170,7 +170,7 @@ static func presets() -> Dictionary:
 		"Single Wave": {
 			"wave_height_m": 2.3, "swell_period_s": 7.5, "wave_direction_deg": 58.0,
 			"steepness": 1.15, "set_punch": 1.0, "wind": -0.2, "break_intensity": 0.7,
-			"break_shape": BREAK_HEAVY, "curl_pitch": 1.15, "bar_position_m": 70.0, "sandbar_height": 1.6,
+			"break_shape": BREAK_HEAVY, "curl_pitch": 1.45, "bar_position_m": 70.0, "sandbar_height": 1.6,
 			"deep_depth_m": 20.0, "tide": 0.1, "beach_slope": 0.55, "sun_time": 0.45,
 			"single_wave": true,
 		},

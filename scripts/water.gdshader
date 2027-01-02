@@ -39,6 +39,7 @@ uniform vec3 u_seed_phases = vec3(0.0, 1.7, 0.4);
 uniform float u_break_depth = 3.0;
 uniform float u_wind_chop = 0.3;
 uniform vec3 u_pitch = vec3(1.6, 0.011, 0.9); // x=Q gain, y=lip drop, z=crest throw
+uniform float u_tip_drop = 0.0; // outer-lip drop gain (past the crest)
 uniform vec2 u_main_dir = vec2(0.0, 1.0);
 
 // World-space tail track, newest first. W is the spray strength.
@@ -184,6 +185,8 @@ vec3 surf_point(vec2 p, vec2 wpos, float total, float hs_loc, float depth, float
 	float stokes = u_stokes_base * (0.35 + 0.65 * shallow_t);
 	hgt += stokes * hgt * hgt / max(hs_loc, 0.05);
 	hgt -= pitch_on * cf3 * cf3 * cf * cf * u_pitch.y * u_hs * total;
+	float tip_f = (1.0 - cf) * smoothstep(0.32, 0.55, cf);
+	hgt -= pitch_on * tip_f * tip_f * u_tip_drop * u_hs * total;
 	vec2 horiz = horiz_base * total * (1.0 - 0.65 * sat) + horiz_pitch * total * (1.0 - 0.25 * sat);
 	horiz += u_main_dir * (u_pitch.z * pitch_on * 0.28 * u_hs * cf3) * total * (1.0 - 0.25 * sat);
 	horiz *= inversesqrt(1.0 + dot(horiz, horiz) / (u_displacement_limit * u_displacement_limit));
@@ -332,14 +335,16 @@ void fragment() {
 	float crest = smoothstep(0.54, 0.72, v_height_norm + (foam_noise - 0.5) * 0.13);
 	float breaking = smoothstep(0.72, 1.18, v_break_index);
 	float compression = smoothstep(0.24, 0.82, v_jac);
-	float crest_foam = crest * (0.18 + 0.66 * compression) * u_foam_intensity;
-	float break_foam = breaking * (0.20 + 0.75 * crest) * (0.42 + foam_noise) * u_foam_intensity;
+	// A pitching lip stays glassy on top; foam belongs on the face
+	// crest and the underside, not the whole sheet (else it reads flat).
+	float crest_foam = crest * (0.18 + 0.66 * compression) * u_foam_intensity * (1.0 - 0.75 * v_pitch);
+	float break_foam = breaking * (0.20 + 0.75 * crest) * (0.42 + foam_noise) * u_foam_intensity * (1.0 - 0.40 * v_pitch);
 	float whitewash = (1.0 - smoothstep(u_break_depth * 0.22, u_break_depth * 0.78, v_depth))
 		* smoothstep(0.30, 0.78, foam_noise2) * u_foam_intensity;
 	whitewash *= 0.45 + 0.55 * smoothstep(0.25, 0.75, foam_noise);
 	float shore_foam = (1.0 - smoothstep(0.05, 0.45, v_depth)) * smoothstep(0.45, 0.8, foam_noise2) * smoothstep(0.17, 0.4, v_thick);
 	// Lip impact + tube underside: compressed/folding surface under a pitch.
-	float lip_foam = compression * (0.38 + crest) * v_pitch * (0.25 + foam_noise) * u_foam_intensity;
+	float lip_foam = compression * (0.38 + crest) * v_pitch * (0.25 + foam_noise) * u_foam_intensity * (0.30 + 0.70 * tube);
 	float under_foam = tube * (0.6 + 0.7 * foam_noise2) * u_foam_intensity;
 	// Lace of foam right at the moving waterline (thickness -> 0 at the edge).
 	float edge_foam = (1.0 - smoothstep(0.02, 0.3, v_thick)) * smoothstep(0.0, 0.05, v_thick) * (0.45 + 0.55 * foam_noise2) * smoothstep(0.17, 0.38, v_thick);

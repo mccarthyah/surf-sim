@@ -412,6 +412,10 @@ func _surface_point(px: float, pz: float, t: float, sc: Dictionary, full_y: bool
 	var stokes := stokes_base() * (0.35 + 0.65 * shallow_t)
 	h += stokes * h * h / maxf(float(sc["hs_loc"]), 0.05)
 	h -= pitch_on * cf3 * cf3 * cf * cf * t_gain * 0.012 * hs * total_scale
+	# Tip drop: grows past the crest ((1-cf)^2, band-limited to the outer
+	# lip) so the lip tip hooks down instead of extending flat.
+	var tip_f := (1.0 - cf) * TerrainProfile.ss(0.32, 0.55, cf)
+	h -= pitch_on * tip_f * tip_f * t_gain * 0.08 * hs * total_scale
 	var sat: float = sc["sat"]
 	# Saturation damps the base Gerstner motion in the collapsed
 	# breaker, but only lightly damps the pitch/throw: folding the lip
@@ -696,6 +700,7 @@ func apply_to_material(mat: ShaderMaterial, sun_dir: Vector3, sun_color: Color, 
 	mat.set_shader_parameter("u_gamma", params.gamma())
 	mat.set_shader_parameter("u_stokes_base", stokes_base())
 	mat.set_shader_parameter("u_pitch", Vector3(params.pitch_gain(), params.throw_gain() * 0.012, params.throw_gain()))
+	mat.set_shader_parameter("u_tip_drop", params.throw_gain() * 0.08)
 	mat.set_shader_parameter("u_main_dir", main_dir)
 	mat.set_shader_parameter("u_foam_intensity", params.break_intensity)
 	mat.set_shader_parameter("u_group", Vector4(_group_kvec.x, _group_kvec.y, _group_omega, _group_phase))

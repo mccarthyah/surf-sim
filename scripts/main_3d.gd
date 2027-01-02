@@ -284,12 +284,12 @@ func _grid_indices(nx: int, nz: int) -> PackedInt32Array:
 func _build_ocean() -> void:
 	# Concentrate the mesh around the lineup and the sandbar. Roughly
 	# the same vertex budget, with more than twice the detail across a lip.
-	var nx := 260
+	var nx := 380
 	var row_z := PackedFloat32Array()
 	for i in 42:
 		row_z.append(lerpf(-420.0, -140.0, float(i) / 42.0))
-	for i in 226:
-		row_z.append(lerpf(-140.0, 18.0, float(i) / 226.0))
+	for i in 330:
+		row_z.append(lerpf(-140.0, 18.0, float(i) / 330.0))
 	for i in 18:
 		row_z.append(lerpf(18.0, 70.0, float(i) / 17.0))
 	var nz := row_z.size() - 1
@@ -1003,7 +1003,7 @@ func _set_single_mode(on: bool) -> void:
 		# Elevated profile from just off the rider's shoulder: the
 		# curl throws over behind him and the pocket stays visible.
 		_cam_yaw = 1.35
-		_cam_pitch = 0.30
+		_cam_pitch = 0.10
 		_cam_dist = 13.0
 		if panel != null:
 			panel.call("set_single_mode", true)
@@ -1052,18 +1052,22 @@ func _on_transport_play_toggled() -> void:
 
 func _on_transport_restart() -> void:
 	_play_t = 0.0
+	_cam_snap = true
 
 
 func _on_transport_jump_ride() -> void:
 	_play_t = clampf(float(SINGLE_RIDE.RIDE_START_T), 0.0, spectrum.single_T - 0.02)
+	_cam_snap = true
 
 
 func _on_transport_skip(seconds: float) -> void:
 	_play_t = clampf(_play_t + seconds, 0.0, spectrum.single_T - 0.02)
+	_cam_snap = true
 
 
 func _on_transport_scrub(t: float) -> void:
 	_play_t = clampf(t, 0.0, spectrum.single_T - 0.02)
+	_cam_snap = true
 
 
 func _on_transport_speed_cycled() -> void:
