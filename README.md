@@ -32,6 +32,18 @@ in metres for this session. Press **L** to try another wave. The sim looks
 for a nearby takeoff spot without rewinding the ocean or clearing your best.
 Changing presets or randomizing the ocean also returns you to the lineup.
 
+## Single wave ride (default view)
+
+The sim now opens on one big set wave that peels into a tube — a single
+packet component wrapped in a Gaussian envelope, with the surfer's whole
+ride baked offline and played back deterministically. The bottom transport
+bar controls it: **Restart**, **-2s / +2s**, **Play / Pause**, **Ride**
+(jump to takeoff), a scrub slider with the cycle time, and playback speed.
+Keyboard: **Space** play/pause, **← / →** scrub (Shift = faster), **R**
+restart. Scrubbing re-poses the surfer exactly, so you can rewind into the
+barrel or fast-forward to the exit at any time. Untick **Single wave ride**
+in the Wave Lab to go back to free surfing the full ocean.
+
 | Input | Action |
 |---|---|
 | `W` / ↑ | Paddle with the swell, then trim |
@@ -61,7 +73,7 @@ Open the panel in the top right to change the ocean live.
 - **Beach & sky** — offshore depth, bar position, tide, beach slope,
   time of day (sun arc + 3 lighting palettes), sim speed.
 - **Presets** — Glassy Offshore, Beginner Whitewash, Fun Beach Break,
-  Heavy Barrel, Storm Surge, Sunset Session. Plus **Random ocean** for a
+  Heavy Barrel, Storm Surge, Sunset Session, Single Wave. Plus **Random ocean** for a
   fresh seed.
 
 ## How the water physics works

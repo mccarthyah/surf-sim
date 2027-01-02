@@ -361,6 +361,34 @@ func update_physics(dt: float, controls: Vector2, t: float) -> void:
 	_refresh_visual(t, dt)
 
 
+## Scrub-able playback pose (Single Wave mode): place the rider from
+## baked data without integrating physics, then refresh visuals. The
+## surface is re-sampled on the baked branch so board orientation and
+## cover always match the rendered wave at time t.
+func apply_playback_pose(p_pos: Vector3, p_vel: Vector2, p_ride: float, p_stroke: float,
+		p_bank: float, p_crouch: float, p_label: String, t: float, dt: float) -> void:
+	pos = Vector3(p_pos.x, 0.0, p_pos.z)
+	vel = p_vel
+	ride_factor = clampf(p_ride, 0.0, 1.0)
+	stroke_phase = p_stroke
+	_bank = p_bank
+	_crouch = p_crouch
+	airborne = false
+	air_y = 0.0
+	wiped_out = false
+	grounded = false
+	can_hop = false
+	can_catch = false
+	riding = ride_factor > 0.5
+	state_label = p_label
+	last_h = p_pos.y
+	var smp := spectrum.sample_at(pos.x, pos.z, t, last_h)
+	last_h = float(smp.height)
+	_normal = smp.normal
+	covered_now = float(smp.covered) > 0.25
+	_refresh_visual(t, dt)
+
+
 func _step(dt: float, controls: Vector2, t: float) -> void:
 	# Advance to the new contact point before sampling. Use this same
 	# branch for forces, pose, takeoff and lip clearance.

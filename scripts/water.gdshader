@@ -25,6 +25,8 @@ uniform float u_stokes_base = 0.13;
 uniform float u_foam_intensity = 0.65;
 uniform vec4 u_group = vec4(0.0, 0.027, 0.33, 0.0); // xy=kvec, z=omega, w=phase
 uniform float u_group_strength = 0.3;
+uniform vec4 u_single = vec4(0.0, 0.0, 1.0, 8.0); // x=on, y=s0, z=sigma, w=c_deep (Single Wave packet)
+uniform float u_single_T = 0.0;
 
 // Bathymetry (mirrors TerrainProfile.physics_depth_at)
 uniform float u_tide = 0.1;
@@ -205,6 +207,10 @@ vec3 sample_surface(vec2 xz, out float depth, out float hs_loc, out float bidx, 
 	float gphase = dot(u_group.xy, wpos) - u_group.z * u_time + u_group.w;
 	float genv1 = 0.5 + 0.5 * cos(gphase);
 	float genv = clamp(1.0 + u_group_strength * (genv1 * genv1 - 0.38), 0.5, 1.7);
+	if (u_single.x > 0.5) {
+		float dd = (dot(u_main_dir, wpos) - (u_single.y + u_single.w * u_time)) / max(u_single.z, 1.0);
+		genv *= exp(-0.5 * dd * dd);
+	}
 
 	hs_loc = max(u_hs * shoal * genv, 0.01);
 	float limit_ratio = u_gamma * max(depth, 0.3) / hs_loc;

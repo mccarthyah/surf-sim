@@ -64,6 +64,16 @@ var _propagation_key: Array = []
 var _offshore_rate := 1.0
 var displacement_limit := 1.0
 
+## Single-wave packet (params.single_wave): one crest travelling through
+## travel space, its Gaussian envelope locked to its own sine peak so it
+## shoals, pitches and collapses as a single wave. single_T is a whole
+## number of peak periods, so the cycle wraps seamlessly. Envelope centre
+## in travel space: s_c(t) = single_s0 + single_c * t.
+var single_s0 := 0.0
+var single_sigma := 1.0
+var single_c := 1.0
+var single_T := 0.0
+
 var _group_kvec := Vector2.ZERO
 var _group_omega: float = 0.0
 var _group_phase: float = 0.0
@@ -175,6 +185,20 @@ func build(p: OceanParams) -> void:
 		# Pitch weight: big swell components carry the lip; chop barely pitches.
 		pitch_ws.append((a_i / max_main_amp) * (1.0 if i < N_MAIN else 0.15))
 
+	if p.single_wave:
+		# One packet crest only: the peak component, amplitude keeping the
+		# Hs variance convention (a = Hs_vis / sqrt(2)). Localisation comes
+		# from _single_env in _scalars_at, locked to this crest's phase.
+		count = 1
+		dir_x = PackedFloat32Array([main_dir.x])
+		dir_z = PackedFloat32Array([main_dir.y])
+		ks = PackedFloat32Array([peak_k])
+		amps = PackedFloat32Array([hs / sqrt(2.0)])
+		omegas = PackedFloat32Array([peak_omega])
+		phases = PackedFloat32Array([0.0])
+		qs = PackedFloat32Array([minf(1.0, gerstner_steep / maxf(peak_k * hs / sqrt(2.0), 0.000001))])
+		pitch_ws = PackedFloat32Array([1.0])
+
 	# Wave-group envelope for set waves.
 	# An oblique packet envelope makes successive sections of a
 	# crest reach the breaking threshold at different times.
@@ -184,6 +208,8 @@ func build(p: OceanParams) -> void:
 
 	displacement_limit = minf(2.1 * hs, 0.22 * peak_length)
 	_build_propagation()
+	if p.single_wave:
+		_compute_single_cycle()
 	break_u = break_u_at(0.0)
 	break_depth = TerrainProfile.physics_depth_at(0.0, TerrainProfile.shore_z_at(0.0, p) - break_u, p)
 
@@ -280,6 +306,36 @@ func group_env_at(warped_pos: Vector2, t: float) -> float:
 	return clampf(1.0 + group_strength() * (e * e - 0.38), 0.5, 1.7)
 
 
+func _compute_single_cycle() -> void:
+	single_c = peak_omega / peak_k
+	single_sigma = 0.62 * peak_length
+	# Snap the start so the envelope centre sits exactly on a sine peak
+	# (k*s0 = pi/2 + 2*pi*n), just offshore of the visible field.
+	var s_raw := -205.0
+	var n := roundf((peak_k * s_raw - PI * 0.5) / TAU)
+	single_s0 = (PI * 0.5 + TAU * n) / peak_k
+	var s_shore := _peak_coordinate(0.0, TerrainProfile.shore_z_at(0.0, params))
+	var t_raw := (s_shore + 2.0 * single_sigma - single_s0) / single_c
+	var t_sim := TAU / peak_omega
+	single_T = maxf(ceili(t_raw / t_sim), 1) * t_sim
+
+
+func _wrap_single_t(t: float) -> float:
+	if params != null and params.single_wave and single_T > 0.0:
+		return fposmod(t, single_T)
+	return t
+
+
+## Gaussian packet envelope in travel space, centred on the crest peak.
+## Mirrored in water.gdshader sample_surface() via u_single.
+func _single_env(wpos: Vector2, t: float) -> float:
+	if params == null or not params.single_wave:
+		return 1.0
+	var te := _wrap_single_t(t)
+	var d := (main_dir.dot(wpos) - (single_s0 + single_c * te)) / single_sigma
+	return exp(-0.5 * d * d)
+
+
 ## -- Parametric surface ---------------------------------------------------
 ## The drawn surface is parametric: grid point (px, pz) maps to world
 ## P(px, pz) via Gerstner displacement + lip pitch/throw + swash clamp.
@@ -296,7 +352,7 @@ func _scalars_at(x: float, z: float, t: float) -> Dictionary:
 	var travel := _travel(u, x)
 	var shoal := travel.y
 	var wpos := Vector2(x, shore * _offshore_rate - travel.x)
-	var env := group_env_at(wpos, t)
+	var env := group_env_at(wpos, t) * _single_env(wpos, t)
 	var hs_loc := hs * shoal * env
 	var ratio := params.gamma() * maxf(depth, 0.3) / maxf(hs_loc, 0.01)
 	var sat := 1.0 - TerrainProfile.ss(0.65, 1.25, ratio)
@@ -318,6 +374,7 @@ func _scalars_at(x: float, z: float, t: float) -> Dictionary:
 
 
 func _surface_point(px: float, pz: float, t: float, sc: Dictionary, full_y: bool = true) -> Vector3:
+	t = _wrap_single_t(t)
 	if count == 0:
 		return Vector3(px, 0.0, pz)
 	if sc.is_empty():
@@ -643,6 +700,8 @@ func apply_to_material(mat: ShaderMaterial, sun_dir: Vector3, sun_color: Color, 
 	mat.set_shader_parameter("u_foam_intensity", params.break_intensity)
 	mat.set_shader_parameter("u_group", Vector4(_group_kvec.x, _group_kvec.y, _group_omega, _group_phase))
 	mat.set_shader_parameter("u_group_strength", group_strength())
+	mat.set_shader_parameter("u_single", Vector4(1.0 if params.single_wave else 0.0, single_s0, single_sigma, single_c))
+	mat.set_shader_parameter("u_single_T", single_T)
 	mat.set_shader_parameter("u_tide", params.tide)
 	mat.set_shader_parameter("u_beach_slope", params.beach_slope)
 	mat.set_shader_parameter("u_deep_depth", params.deep_depth_m)

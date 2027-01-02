@@ -15,6 +15,7 @@ extends Node3D
 
 const TouchControls := preload("res://scripts/touch_controls.gd")
 const UI_PANEL_SCRIPT := "res://scripts/ui_panel_3d.gd"
+const SINGLE_RIDE := preload("res://scripts/single_wave_ride.gd")
 const WATER_SHADER := "res://scripts/water.gdshader"
 
 var params: OceanParams
@@ -66,6 +67,15 @@ var _follow_angle := 0.0
 var _track := PackedVector4Array()
 var _next_track_sample := 0.0
 
+## Single Wave playback mode: one packet wave, baked ride, scrub-able time.
+var _single_mode := false
+var _play_t := 0.0
+var _play_playing := true
+var _play_speeds: Array[float] = [0.25, 0.5, 1.0, 2.0, 4.0]
+var _play_speed_idx := 2
+var _saved_params: Dictionary = {}
+var _last_delta := 0.0
+
 
 # ---------------------------------------------------------------------------
 # Setup
@@ -103,6 +113,13 @@ func _ready() -> void:
 	add_child(panel)
 	panel.connect("ocean_changed", _queue_lineup)
 	panel.connect("camera_mode_requested", _set_camera_mode)
+	panel.connect("single_mode_requested", _set_single_mode)
+	panel.connect("transport_play_toggled", _on_transport_play_toggled)
+	panel.connect("transport_restart", _on_transport_restart)
+	panel.connect("transport_jump_ride", _on_transport_jump_ride)
+	panel.connect("transport_skip", _on_transport_skip)
+	panel.connect("transport_scrub", _on_transport_scrub)
+	panel.connect("transport_speed_cycled", _on_transport_speed_cycled)
 	panel.call("setup", params)
 	panel.call("set_panel_visible", false)
 	if DisplayServer.is_touchscreen_available() or args.has("--touch-controls"):
@@ -115,6 +132,7 @@ func _ready() -> void:
 	_apply_water_uniforms()
 	_refresh_signatures()
 	_update_guides()
+	_set_single_mode(true)
 
 
 func _std_mat(color: Color, rough: float = 0.9, metallic: float = 0.0) -> StandardMaterial3D:
@@ -687,8 +705,19 @@ func _process(delta: float) -> void:
 	if _self_test_done:
 		return
 	_raw_time += delta
+	_last_delta = delta
 	var sdt := 0.0 if params.paused else minf(delta, 0.1) * params.sim_speed
-	sim_time += sdt
+	if _single_mode:
+		if _play_playing:
+			_play_t = fposmod(_play_t + delta * _play_speed_value(), maxf(spectrum.single_T, 0.001))
+		if Input.is_physical_key_pressed(KEY_LEFT):
+			_play_t = clampf(_play_t - delta * _scrub_rate(), 0.0, spectrum.single_T - 0.02)
+		if Input.is_physical_key_pressed(KEY_RIGHT):
+			_play_t = clampf(_play_t + delta * _scrub_rate(), 0.0, spectrum.single_T - 0.02)
+		sim_time = _play_t
+		sdt = 0.0
+	else:
+		sim_time += sdt
 
 	# Parameter signatures -> spectrum / terrain / sun refresh.
 	var wave_sig := _wave_signature()
@@ -723,9 +752,11 @@ func _process(delta: float) -> void:
 		_ocean_mat.set_shader_parameter("u_group_strength", spectrum.group_strength())
 		_ocean_mat.set_shader_parameter("u_stokes_base", spectrum.stokes_base())
 
-	if _touch:
+	if _single_mode:
+		_apply_playback()
+	elif _touch:
 		_touch.update_state(surfer, params.paused)
-	surfer.update_physics(sdt, _read_move_input(), sim_time)
+		surfer.update_physics(sdt, _read_move_input(), sim_time)
 	_update_wake()
 
 	# Ambience: clouds drift, palms sway, buoys bob on the physics surface.
@@ -771,6 +802,8 @@ func _process(delta: float) -> void:
 		panel.call("update_ride_hud", surfer)
 		if panel.call("is_panel_visible"):
 			panel.call("set_status", _status_text())
+		if _single_mode:
+			panel.call("set_timeline", _play_t, spectrum.single_T, _play_playing, _play_speed_value())
 
 
 func _update_wake() -> void:
@@ -918,10 +951,113 @@ func _input(event: InputEvent) -> void:
 
 
 func _toggle_pause() -> void:
+	if _single_mode:
+		_play_playing = not _play_playing
+		return
 	params.paused = not params.paused
 	panel.call("refresh_from_params")
 	if _touch:
 		_touch.update_state(surfer, params.paused)
+
+
+func _play_speed_value() -> float:
+	return _play_speeds[_play_speed_idx]
+
+
+func _scrub_rate() -> float:
+	return 18.0 if Input.is_physical_key_pressed(KEY_SHIFT) else 6.0
+
+
+## Single Wave mode on/off. On: force the Single Wave preset (one packet
+## wave) and play the baked ride on a scrub-able timeline. Off: restore
+## the exact ocean-lab params in effect before, return to lineup.
+func _set_single_mode(on: bool) -> void:
+	if on == _single_mode:
+		return
+	var keys := ["wave_height_m", "swell_period_s", "wave_direction_deg", "steepness",
+		"set_punch", "wind", "break_intensity", "break_shape", "curl_pitch",
+		"bar_position_m", "sandbar_height", "deep_depth_m", "tide", "beach_slope",
+		"sun_time", "single_wave"]
+	if on:
+		_saved_params.clear()
+		for k in keys:
+			_saved_params[k] = params.get(k)
+		params.apply_preset("Single Wave")
+		params.paused = false
+		spectrum.build(params)
+		_build_terrain()
+		_rebuild_decor()
+		_apply_water_uniforms()
+		_refresh_signatures()
+		_single_mode = true
+		_play_t = 0.0
+		_play_playing = true
+		_play_speed_idx = 2
+		sim_time = 0.0
+		_set_camera_mode(2)
+		# Elevated profile from just off the rider's shoulder: the
+		# curl throws over behind him and the pocket stays visible.
+		_cam_yaw = 1.35
+		_cam_pitch = 0.30
+		_cam_dist = 13.0
+		if panel != null:
+			panel.call("set_single_mode", true)
+			panel.call("refresh_from_params")
+			panel.call("set_timeline", 0.0, spectrum.single_T, true, 1.0)
+	else:
+		for k in keys:
+			if _saved_params.has(k):
+				params.set(k, _saved_params[k])
+		params.single_wave = false
+		spectrum.build(params)
+		_build_terrain()
+		_rebuild_decor()
+		_apply_water_uniforms()
+		_refresh_signatures()
+		_single_mode = false
+		if panel != null:
+			panel.call("set_single_mode", false)
+			panel.call("refresh_from_params")
+		_queue_lineup()
+
+
+func _apply_playback() -> void:
+	var st: Dictionary = SINGLE_RIDE.sample_at_time(sim_time)
+	if st.is_empty():
+		return
+	surfer.ride_distance = float(st["ride_distance"])
+	surfer.ride_time = float(st["ride_time"])
+	surfer.best_distance = float(st["best_distance"])
+	surfer.wave_count = int(st["wave_count"])
+	surfer.barrel_time = float(st["barrel_time"])
+	surfer.apply_playback_pose(st["pos"], st["vel"], float(st["ride_factor"]),
+		float(st["stroke_phase"]), float(st["bank"]), float(st["crouch"]),
+		String(st["label"]), sim_time, _last_delta)
+
+
+func _on_transport_play_toggled() -> void:
+	if _single_mode:
+		_play_playing = not _play_playing
+
+
+func _on_transport_restart() -> void:
+	_play_t = 0.0
+
+
+func _on_transport_jump_ride() -> void:
+	_play_t = clampf(float(SINGLE_RIDE.RIDE_START_T), 0.0, spectrum.single_T - 0.02)
+
+
+func _on_transport_skip(seconds: float) -> void:
+	_play_t = clampf(_play_t + seconds, 0.0, spectrum.single_T - 0.02)
+
+
+func _on_transport_scrub(t: float) -> void:
+	_play_t = clampf(t, 0.0, spectrum.single_T - 0.02)
+
+
+func _on_transport_speed_cycled() -> void:
+	_play_speed_idx = (_play_speed_idx + 1) % _play_speeds.size()
 
 
 func _orbit(delta: Vector2) -> void:
@@ -965,12 +1101,18 @@ func _unhandled_input(event: InputEvent) -> void:
 				KEY_P:
 					_toggle_pause()
 				KEY_R:
-					params.wave_seed = randi_range(1, 100000)
-					_queue_lineup()
+					if _single_mode:
+						_play_t = 0.0
+					else:
+						params.wave_seed = randi_range(1, 100000)
+						_queue_lineup()
 				KEY_L:
 					_queue_lineup()
 				KEY_SPACE:
-					surfer.request_hop()
+					if _single_mode:
+						_play_playing = not _play_playing
+					else:
+						surfer.request_hop()
 
 
 func _update_camera(delta: float) -> void:
@@ -1190,5 +1332,40 @@ func _run_self_test() -> int:
 			ok = false
 			print("WAVE3D_SELF_TEST caught a wave without paddling")
 		s.free()
+	# --- Single Wave mode: the packet must tube, and the baked ride be sane.
+	var sp := OceanParams.new()
+	sp.apply_preset("Single Wave")
+	var sspec := WaveSpectrum3D.new()
+	sspec.build(sp)
+	var tube_found := false
+	var stt := 0.0
+	while stt <= sspec.single_T and not tube_found:
+		var sgx := -60.0
+		while sgx <= 60.0 and not tube_found:
+			var sshore := TerrainProfile.shore_z_at(sgx, sp)
+			var sgz := sshore - sspec.break_u - 12.0
+			while sgz <= sshore + 10.0:
+				var ssmp := sspec.sample_at(sgx, sgz, stt, -INF)
+				if float(ssmp.covered) > 0.25 and float(ssmp.overhead) > 1.2:
+					tube_found = true
+					break
+				sgz += 2.0
+			sgx += 10.0
+		stt += 0.5
+	if not tube_found:
+		ok = false
+		print("WAVE3D_SELF_TEST Single Wave produced no tube in its cycle")
+	var ride_mid: Dictionary = SINGLE_RIDE.sample_at_time(sspec.single_T * 0.5)
+	var barrel_found := false
+	for ri in SINGLE_RIDE.sample_count():
+		if "barrel" in String(SINGLE_RIDE.STATE[ri]):
+			barrel_found = true
+			break
+	if SINGLE_RIDE.sample_count() < 100 or ride_mid.is_empty() \
+			or not (ride_mid["pos"] as Vector3).is_finite() or not barrel_found:
+		ok = false
+		print("WAVE3D_SELF_TEST baked Single Wave ride data invalid")
+	print("WAVE3D Single Wave tube=", tube_found, " ride_samples=", SINGLE_RIDE.sample_count(),
+		" barrel=", barrel_found, " T=", snappedf(sspec.single_T, 0.1))
 	print("WAVE3D_SELF_TEST ", "PASS" if ok else "FAIL")
 	return 0 if ok else 1

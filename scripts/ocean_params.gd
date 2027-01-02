@@ -37,6 +37,7 @@ var sun_time: float = 0.38 ## 0 morning .. 0.45 midday .. 1 sunset
 var sim_speed: float = 1.0
 var show_guides: bool = false
 var paused: bool = false
+var single_wave: bool = false ## one envelope-locked packet wave (Single Wave ride mode)
 
 
 func break_shape_name() -> String:
@@ -165,6 +166,13 @@ static func presets() -> Dictionary:
 			"steepness": 0.95, "set_punch": 1.3, "wind": -0.35, "break_intensity": 0.55,
 			"break_shape": BREAK_PLUNGING, "curl_pitch": 1.0, "bar_position_m": 70.0, "sandbar_height": 1.1,
 			"deep_depth_m": 18.0, "tide": 0.45, "beach_slope": 0.45, "sun_time": 0.97,
+		},
+		"Single Wave": {
+			"wave_height_m": 2.3, "swell_period_s": 7.5, "wave_direction_deg": 58.0,
+			"steepness": 1.15, "set_punch": 1.0, "wind": -0.2, "break_intensity": 0.7,
+			"break_shape": BREAK_HEAVY, "curl_pitch": 1.15, "bar_position_m": 70.0, "sandbar_height": 1.6,
+			"deep_depth_m": 20.0, "tide": 0.1, "beach_slope": 0.55, "sun_time": 0.45,
+			"single_wave": true,
 		},
 	}
 

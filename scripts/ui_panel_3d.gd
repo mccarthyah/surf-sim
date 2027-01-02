@@ -4,6 +4,13 @@ extends CanvasLayer
 
 signal ocean_changed
 signal camera_mode_requested(mode: int)
+signal single_mode_requested(on: bool)
+signal transport_play_toggled
+signal transport_restart
+signal transport_jump_ride
+signal transport_skip(seconds: float)
+signal transport_scrub(t: float)
+signal transport_speed_cycled
 
 const INK := Color(0.09, 0.23, 0.29)
 const TEAL := Color(0.05, 0.48, 0.62)
@@ -29,6 +36,16 @@ var _guides_check: CheckBox
 var _shape_option: OptionButton
 var _camera_buttons: Array[Button] = []
 var _sliders: Dictionary = {}
+var _preset_buttons: Array[Button] = []
+var _random_button: Button
+var _single_check: CheckBox
+var _single_on := false
+var _transport: PanelContainer
+var _tl_slider: HSlider
+var _tl_label: Label
+var _play_button: Button
+var _speed_button: Button
+var _timeline_guard := false
 var _value_labels: Dictionary = {}
 
 
@@ -122,6 +139,17 @@ func setup(p: OceanParams) -> void:
 	outer.add_child(_summary)
 	_summary.add_child(_status_label)
 	_summary.add_child(HSeparator.new())
+	_single_check = CheckBox.new()
+	_single_check.text = "Single wave ride (scrub-able tube)"
+	_single_check.focus_mode = Control.FOCUS_NONE
+	_single_check.add_theme_font_size_override("font_size", 14)
+	_single_check.add_theme_color_override("font_color", INK)
+	_single_check.add_theme_color_override("font_unpressed_color", INK)
+	_single_check.add_theme_color_override("font_pressed_color", INK)
+	_single_check.add_theme_color_override("font_hover_color", INK)
+	_single_check.toggled.connect(func(on: bool) -> void: single_mode_requested.emit(on))
+	_summary.add_child(_single_check)
+	_summary.add_child(HSeparator.new())
 
 	_summary.add_child(_make_label("PRESETS", 13, TEAL_DARK))
 	var grid := GridContainer.new()
@@ -136,6 +164,7 @@ func setup(p: OceanParams) -> void:
 			params.apply_preset(pname)
 			ocean_changed.emit()
 			refresh_from_params())
+		_preset_buttons.append(btn)
 		grid.add_child(btn)
 	_summary.add_child(HSeparator.new())
 
@@ -223,6 +252,7 @@ func setup(p: OceanParams) -> void:
 	random_btn.pressed.connect(func() -> void:
 		params.wave_seed = int(Time.get_unix_time_from_system()) % 100000 + randi() % 1000
 		ocean_changed.emit())
+	_random_button = random_btn
 	foot_row.add_child(random_btn)
 
 	_help = _make_label("WASD / arrows · Space air · L lineup · C view · drag to orbit · wheel zoom · H panel · G guide · P pause", 11, Color(0.4, 0.52, 0.56))
@@ -243,6 +273,7 @@ func setup(p: OceanParams) -> void:
 	add_child(_fab)
 
 	_build_ride_hud()
+	_build_transport()
 	refresh_from_params()
 
 
@@ -341,6 +372,8 @@ func update_ride_hud(rider: Surfer3D) -> void:
 		_hint.text = "Paddle now!   Hold W to catch the wave"
 	else:
 		_hint.text = "Hold W to paddle in   ·   S paddle out"
+	if _single_on:
+		_hint.text = "Space play/pause · arrows scrub · C camera"
 
 
 func _section(parent: VBoxContainer, title: String) -> void:
@@ -467,3 +500,90 @@ func _format_value(key: String, v: float) -> String:
 				return "Afternoon"
 			return "Sunset"
 	return "%.2f" % v
+
+func _build_transport() -> void:
+	_transport = PanelContainer.new()
+	_transport.anchor_left = 0.5
+	_transport.anchor_right = 0.5
+	_transport.anchor_top = 1.0
+	_transport.anchor_bottom = 1.0
+	_transport.offset_left = -352.0
+	_transport.offset_right = 352.0
+	_transport.offset_top = -68.0
+	_transport.offset_bottom = -12.0
+	_transport.add_theme_stylebox_override("panel", _box_style(Color(0.015, 0.12, 0.17, 0.92), Color(0.48, 0.94, 0.85, 0.9)))
+	add_child(_transport)
+	var row := HBoxContainer.new()
+	row.add_theme_constant_override("separation", 6)
+	_transport.add_child(row)
+	var restart_btn := _make_button("Restart")
+	restart_btn.custom_minimum_size.x = 64
+	restart_btn.pressed.connect(func() -> void: transport_restart.emit())
+	row.add_child(restart_btn)
+	var back_btn := _make_button("-2s")
+	back_btn.custom_minimum_size.x = 42
+	back_btn.pressed.connect(func() -> void: transport_skip.emit(-2.0))
+	row.add_child(back_btn)
+	_play_button = _make_button("Pause")
+	_play_button.custom_minimum_size.x = 58
+	_play_button.pressed.connect(func() -> void: transport_play_toggled.emit())
+	row.add_child(_play_button)
+	var fwd_btn := _make_button("+2s")
+	fwd_btn.custom_minimum_size.x = 42
+	fwd_btn.pressed.connect(func() -> void: transport_skip.emit(2.0))
+	row.add_child(fwd_btn)
+	var ride_btn := _make_button("Ride")
+	ride_btn.custom_minimum_size.x = 48
+	ride_btn.pressed.connect(func() -> void: transport_jump_ride.emit())
+	row.add_child(ride_btn)
+	_tl_slider = HSlider.new()
+	_tl_slider.min_value = 0.0
+	_tl_slider.max_value = 40.0
+	_tl_slider.step = 0.05
+	_tl_slider.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_tl_slider.focus_mode = Control.FOCUS_NONE
+	_tl_slider.value_changed.connect(func(v: float) -> void:
+		if not _timeline_guard:
+			transport_scrub.emit(v))
+	row.add_child(_tl_slider)
+	_tl_label = _make_label("0.0s / 0.0s", 13, Color.WHITE)
+	_tl_label.custom_minimum_size.x = 108
+	_tl_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	row.add_child(_tl_label)
+	_speed_button = _make_button("1x")
+	_speed_button.custom_minimum_size.x = 44
+	_speed_button.pressed.connect(func() -> void: transport_speed_cycled.emit())
+	row.add_child(_speed_button)
+	_transport.visible = false
+
+
+## Single Wave mode UI state: transport bar shown, ocean-lab controls
+## locked (the baked ride is tuned to the Single Wave preset).
+func set_single_mode(on: bool) -> void:
+	_single_on = on
+	if _single_check != null:
+		_single_check.set_pressed_no_signal(on)
+	if _transport != null:
+		_transport.visible = on
+	for b in _preset_buttons:
+		b.disabled = on
+	if _random_button != null:
+		_random_button.disabled = on
+	if _pause_button != null:
+		_pause_button.disabled = on
+	if _shape_option != null:
+		_shape_option.disabled = on
+	for key in _sliders.keys():
+		(_sliders[key] as HSlider).disabled = on
+
+
+func set_timeline(t: float, total: float, playing: bool, speed_mult: float) -> void:
+	if _transport == null:
+		return
+	_timeline_guard = true
+	_tl_slider.max_value = total
+	_tl_slider.set_value_no_signal(t)
+	_timeline_guard = false
+	_tl_label.text = "%.1fs / %.1fs" % [t, total]
+	_play_button.text = "Pause" if playing else "Play"
+	_speed_button.text = "%sx" % str(speed_mult)
