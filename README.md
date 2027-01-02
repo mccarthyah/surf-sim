@@ -37,7 +37,8 @@ Changing presets or randomizing the ocean also returns you to the lineup.
 The sim now opens on one big set wave that peels into a tube — a single
 packet component wrapped in a Gaussian envelope, with the surfer's whole
 ride baked offline and played back deterministically. The bottom transport
-bar controls it: **Restart**, **-2s / +2s**, **Play / Pause**, **Ride**
+bar controls it (**? Controls** reopens the on-screen help card):
+**Restart**, **-2s / +2s**, **Play / Pause**, **Ride**
 (jump to takeoff), a scrub slider with the cycle time, and playback speed.
 Keyboard: **Space** play/pause, **← / →** scrub (Shift = faster), **R**
 restart. Scrubbing re-poses the surfer exactly, so you can rewind into the
@@ -63,7 +64,9 @@ The camera starts behind the surfer. Rotating it leaves the controls unchanged.
 
 ## Wave Lab
 
-Open the panel in the top right to change the ocean live.
+Open the panel in the top right (**Controls / Wave Lab**) to change the
+ocean live. A controls card is shown on load; hide it with **Got it** and
+reopen it from the transport bar's **? Controls** button.
 
 - **Wave spectrum** — significant height Hs, peak period Tp, swell direction,
   steepness / crest sharpness, set-wave punch, wind chop.

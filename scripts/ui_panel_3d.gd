@@ -12,6 +12,9 @@ signal transport_skip(seconds: float)
 signal transport_scrub(t: float)
 signal transport_speed_cycled
 
+const SINGLE_HELP := "Bottom bar: Play/Pause, -2s / +2s, Ride (jump to takeoff), drag the slider to scrub time, 1x cycles speed.\nMouse/touch: drag to orbit, wheel to zoom.\nKeys (click the water first): Space play/pause, arrow keys scrub, R restart, C camera, H panel."
+const FREE_HELP := "WASD / arrow keys paddle and steer - you stand up automatically on takeoff. Space launches off the lip, L returns to the lineup, C cycles camera, drag orbits, wheel zooms.\n\nTouch: on-screen paddle/trim/air buttons, drag the water to orbit.\nTick Single wave ride above for the replay transport bar (play, scrub, rewind)."
+
 const INK := Color(0.09, 0.23, 0.29)
 const TEAL := Color(0.05, 0.48, 0.62)
 const TEAL_DARK := Color(0.03, 0.36, 0.48)
@@ -46,6 +49,8 @@ var _tl_label: Label
 var _play_button: Button
 var _speed_button: Button
 var _timeline_guard := false
+var _help_card: PanelContainer
+var _help_body: Label
 var _value_labels: Dictionary = {}
 
 
@@ -255,25 +260,27 @@ func setup(p: OceanParams) -> void:
 	_random_button = random_btn
 	foot_row.add_child(random_btn)
 
-	_help = _make_label("WASD / arrows · Space air · L lineup · C view · drag to orbit · wheel zoom · H panel · G guide · P pause", 11, Color(0.4, 0.52, 0.56))
+	_help = _make_label(SINGLE_HELP, 11, Color(0.4, 0.52, 0.56))
 	_help.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	outer.add_child(_help)
 
-	_fab = _make_button("Wave Lab   [H]")
+	_fab = _make_button("Controls / Wave Lab  [H]")
+	_fab.add_theme_font_size_override("font_size", 15)
 	_fab.anchor_left = 1.0
 	_fab.anchor_right = 1.0
 	_fab.anchor_top = 0.0
 	_fab.anchor_bottom = 0.0
-	_fab.offset_left = -144.0
+	_fab.offset_left = -216.0
 	_fab.offset_right = -12.0
 	_fab.offset_top = 12.0
-	_fab.offset_bottom = 46.0
+	_fab.offset_bottom = 52.0
 	_fab.visible = false
 	_fab.pressed.connect(func() -> void: set_panel_visible(true))
 	add_child(_fab)
 
 	_build_ride_hud()
 	_build_transport()
+	_build_help_card()
 	refresh_from_params()
 
 
@@ -554,6 +561,12 @@ func _build_transport() -> void:
 	_speed_button.custom_minimum_size.x = 44
 	_speed_button.pressed.connect(func() -> void: transport_speed_cycled.emit())
 	row.add_child(_speed_button)
+	var help_btn := _make_button("? Controls")
+	help_btn.custom_minimum_size.x = 78
+	help_btn.pressed.connect(func() -> void:
+		if _help_card != null:
+			_help_card.visible = not _help_card.visible)
+	row.add_child(help_btn)
 	_transport.visible = false
 
 
@@ -575,6 +588,10 @@ func set_single_mode(on: bool) -> void:
 		_shape_option.disabled = on
 	for key in _sliders.keys():
 		(_sliders[key] as HSlider).disabled = on
+	if _help_body != null:
+		_help_body.text = SINGLE_HELP if on else FREE_HELP
+	if _help != null:
+		_help.text = SINGLE_HELP if on else FREE_HELP
 
 
 func set_timeline(t: float, total: float, playing: bool, speed_mult: float) -> void:
@@ -587,3 +604,36 @@ func set_timeline(t: float, total: float, playing: bool, speed_mult: float) -> v
 	_tl_label.text = "%.1fs / %.1fs" % [t, total]
 	_play_button.text = "Pause" if playing else "Play"
 	_speed_button.text = "%sx" % str(speed_mult)
+
+## On-screen controls card, visible at load so the transport bar, camera
+## and keyboard shortcuts are discoverable without opening the panel.
+## Reopen any time with the "? Controls" button on the transport bar
+## (or the panel button in free-surf mode).
+func _build_help_card() -> void:
+	_help_card = PanelContainer.new()
+	_help_card.anchor_left = 0.0
+	_help_card.anchor_right = 0.0
+	_help_card.anchor_top = 1.0
+	_help_card.anchor_bottom = 1.0
+	_help_card.offset_left = 12.0
+	_help_card.offset_right = 432.0
+	_help_card.offset_top = -302.0
+	_help_card.offset_bottom = -84.0
+	_help_card.add_theme_stylebox_override("panel", _box_style(Color(0.015, 0.12, 0.17, 0.95), Color(0.48, 0.94, 0.85, 0.9)))
+	add_child(_help_card)
+	var vbox := VBoxContainer.new()
+	vbox.add_theme_constant_override("separation", 6)
+	_help_card.add_child(vbox)
+	vbox.add_child(_make_label("How to control the sim", 16, Color(0.55, 0.95, 0.88)))
+	_help_body = _make_label(SINGLE_HELP, 13, Color.WHITE)
+	_help_body.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_help_body.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	vbox.add_child(_help_body)
+	var close_row := HBoxContainer.new()
+	vbox.add_child(close_row)
+	var spacer := Control.new()
+	spacer.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	close_row.add_child(spacer)
+	var got_btn := _make_button("Got it - hide")
+	got_btn.pressed.connect(func() -> void: _help_card.visible = false)
+	close_row.add_child(got_btn)
